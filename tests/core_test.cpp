@@ -3,6 +3,7 @@
 #include <iostream>
 #include "ScoreJson.h"
 #include "Voice.h"
+#include "Pokedex.h"
 #include "Weather.h"
 #include "Devotional.h"
 using namespace retro;
@@ -284,5 +285,34 @@ int main(){
   VoiceReply hoops=ask("{\"heard\":\"follow Duke basketball\",\"action\":\"follow_team\",\"league\":\"CBB\",\"team\":\"DUKE\",\"team_name\":\"Duke Blue Devils\"}");assert(hoops.ok&&hoops.action==VoiceAction::Follow&&hoops.league==4&&hoops.teamId=="150");
   VoiceReply st=ask("{\"heard\":\"Big East standings\",\"action\":\"open_standings\",\"league\":\"CBB\",\"group\":\"Big East\",\"team\":null,\"answer\":\"ok\"}");assert(st.ok&&st.action==VoiceAction::OpenStandings&&st.league==4&&st.scope=="4");
   VoiceReply uc=ask("{\"heard\":\"UConn score\",\"action\":\"open_game\",\"league\":\"CBB\",\"team\":\"CONN\",\"answer\":\"ok\"}");assert(uc.ok&&uc.action==VoiceAction::OpenGame&&uc.league==4&&uc.gameId=="401920686");}
- std::cout<<"PASS: debounce, hold exclusivity, dates/DST, ESPN normalization, cache roundtrip, malformed response retention, freshness, missing scores, recent-games feed merging, Bible references/layout, weather decoding, game-aware refresh planning, upcoming games, and the devotional\n";
+ {// Pokedex: names as a child says them, the cards, the cries, the voice action.
+  JsonDocument ix;deserializeJson(ix,"[[4,\"Charmander\"],[5,\"Charmeleon\"],[25,\"Pikachu\"],[26,\"Raichu\"],[29,\"Nidoran F\"],[32,\"Nidoran M\"],[63,\"Abra\"],[64,\"Kadabra\"],[122,\"Mr. Mime\"],[150,\"Mewtwo\"],[151,\"Mew\"]]");
+  const auto dex=decodeDexIndex(ix.as<JsonVariantConst>());assert(dex.size()==11);
+  auto num=[&](const char* s){const int i=findPokemon(dex,s);return i<0?-1:dex[i].n;};
+  assert(num("Pikachu")==25&&num("show me a pikachu")==25&&num("Mew")==151&&num("mewtwo")==150&&num("tell me about Mewtwo")==150&&num("Kadabra")==64&&num("abra")==63);
+  assert(num("Nidoran female")==29&&num("nidoran male")==32&&num("Nidoran F")==29&&num("mister mime")==122&&num("Mr. Mime")==122&&num("number 25")==25&&num("26")==26&&num("charm")==5-1&&num("Togepi")==-1&&num("")==-1&&num("number 200")==-1);
+  JsonDocument cd;deserializeJson(cd,"{\"n\":25,\"name\":\"Pikachu\",\"genus\":\"Mouse Pokemon\",\"types\":[\"ELECTRIC\"],\"ht\":\"1'04\\\"\",\"wt\":\"13.2 LB\",\"stats\":[35,55,40,50,50,90],\"flavor\":\"When several of these Pokemon gather, their electricity could build and cause lightning storms.\",\"evo\":\"PIKACHU > RAICHU (THUNDER STONE)\",\"weak\":[[\"GROUND\",2]],\"strong\":[\"WATER\",\"FLYING\"],\"catch\":190,\"catchWord\":\"EASY\",\"legend\":\"\",\"find\":\"VIRIDIAN FOREST\",\"chain\":[[[25,\"\"]],[[26,\"THUNDER STONE\"]]]}");
+  DexCard card;assert(decodeDexCard(cd.as<JsonVariantConst>(),card)&&card.n==25&&card.types.size()==1&&card.stats[5]==90&&card.ht=="1'04\""&&dexNumber(card.n)=="#025");
+  assert(card.weak.size()==1&&card.weak[0].first=="GROUND"&&card.weak[0].second==2&&card.strong.size()==2&&card.catchRate==190&&card.catchWord=="EASY"&&card.legend.empty()&&card.find=="VIRIDIAN FOREST");
+  assert(card.chain.size()==2&&card.chain[0][0].first==25&&card.chain[1][0].second=="THUNDER STONE");
+  assert(dexSpeech(card)=="Pikachu, the Mouse Pok\u00e9mon. When several of these Pok\u00e9mon gather, their electricity could build and cause lightning storms.");
+  JsonDocument bad;deserializeJson(bad,"{\"n\":3}");assert(!decodeDexCard(bad.as<JsonVariantConst>(),card));
+  {// dex.bin's header: two Pokemon, three parts each, packed after a 54-byte header
+   std::vector<uint8_t> h={'D','E','X','1',2,0};auto put=[&](uint32_t v){for(int i=0;i<4;i++)h.push_back(v>>(8*i));};
+   for(uint32_t at=54,i=0;i<6;i++){put(at);put(10+i);at+=10+i;}
+   uint32_t off=0,len=0;assert(dexHeaderSize(2)==54&&dexSlot(h.data(),h.size(),129,1,DEX_CARD,off,len)&&off==54&&len==10);
+   assert(dexSlot(h.data(),h.size(),129,2,DEX_CRY,off,len)&&off==114&&len==15);
+   assert(!dexSlot(h.data(),h.size(),128,2,DEX_CRY,off,len)&&!dexSlot(h.data(),h.size(),129,3,DEX_CARD,off,len)&&!dexSlot(h.data(),h.size(),129,0,DEX_CARD,off,len)&&!dexSlot(h.data(),h.size(),129,1,3,off,len)&&!dexSlot(h.data(),40,129,1,DEX_CARD,off,len));
+   h[3]='2';assert(!dexSlot(h.data(),h.size(),129,1,DEX_CARD,off,len));
+   std::vector<uint8_t> ic={'I','C','N','1',2,0,8};for(int i=0;i<16;i++)ic.push_back(i);int s=0;
+   assert(dexIcon(ic,2,s)==ic.data()+15&&s==8&&*dexIcon(ic,2,s)==8&&!dexIcon(ic,3,s)&&s==0&&!dexIcon(ic,0,s));ic.pop_back();assert(!dexIcon(ic,2,s));}
+  assert(mulawSample(0xFF)==0&&mulawSample(0x7F)==0&&mulawSample(0x00)==-32124&&mulawSample(0x80)==32124&&mulawSample(0xF0)==-mulawSample(0x70));
+  const Snapshot* none[5]={nullptr,nullptr,nullptr,nullptr,nullptr};
+  auto ask=[&](const char* content){JsonDocument x;deserializeJson(x,std::string("{\"choices\":[{\"message\":{\"content\":\"")+jsonEscape(content)+"\"}}]}");return parseVoiceReply(x,none);};
+  VoiceReply pk=ask("{\"heard\":\"tell me about Pikachu\",\"action\":\"open_pokemon\",\"name\":\"Pikachu\",\"answer\":null}");assert(pk.ok&&pk.action==VoiceAction::OpenPokemon&&pk.name=="Pikachu"&&pk.answer.empty());
+  VoiceReply ty=ask("{\"heard\":\"what type is Gengar\",\"action\":\"open_pokemon\",\"name\":\"Gengar\",\"answer\":\"Gengar is a Ghost and Poison type.\"}");assert(ty.ok&&ty.name=="Gengar"&&!ty.answer.empty());
+  VoiceReply all=ask("{\"heard\":\"open the pokedex\",\"action\":\"open_pokemon\",\"name\":null}");assert(all.ok&&all.action==VoiceAction::OpenPokemon&&all.name.empty());
+  assert(voiceSystemPrompt(true).find("open_pokemon")!=std::string::npos&&voiceSystemPrompt(true).find("or a Pokemon!")!=std::string::npos);
+  assert(voiceSystemPrompt().find("okemon")==std::string::npos&&voiceSystemPrompt().find("okedex")==std::string::npos&&voiceSystemPrompt().find("the Bible and the weather. Ask")!=std::string::npos);} // switched off (the default), voice does not know it
+ std::cout<<"PASS: debounce, hold exclusivity, dates/DST, ESPN normalization, cache roundtrip, malformed response retention, freshness, missing scores, recent-games feed merging, Bible references/layout, weather decoding, game-aware refresh planning, upcoming games, the devotional, and the Pokedex\n";
 }

@@ -8,3 +8,8 @@ previews/*.pbm
 
 assets/logos/source/
 release/
+previews/pokedex*
+previews/device-charizard.png
+previews/device-eevee.png
+previews/device-list.png
+.cache/

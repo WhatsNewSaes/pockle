@@ -20,6 +20,8 @@ SIZE=$(grep "^spiffs," firmware/RetroSports/partitions.csv | cut -d, -f5 | tr -d
 mkdir -p .tools/bible/fs/devo && cp devotionals/out/*.json .tools/bible/fs/devo/ 2>/dev/null || true
 # Scenes (dithered plates) and character cards.
 rm -rf .tools/bible/fs/scenes .tools/bible/fs/chars; mkdir -p .tools/bible/fs/scenes .tools/bible/fs/chars && cp scenes/out/*.img scenes/days.json .tools/bible/fs/scenes/ 2>/dev/null; cp characters/out/index.json characters/out/cards/*.json .tools/bible/fs/chars/ 2>/dev/null || true
+# The Pokedex (tools/build_pokedex.py), when it has been built on this Mac: never in the repository.
+rm -rf .tools/bible/fs/dex; if [ -f .tools/pokedex/out/index.json ]; then mkdir -p .tools/bible/fs/dex && cp .tools/pokedex/out/* .tools/bible/fs/dex/; fi
 MK=$(ls .tools/data/packages/esp32/tools/mklittlefs/*/mklittlefs | head -1)
 "$MK" -c .tools/bible/fs -p 256 -b 4096 -s "$SIZE" .tools/bible/littlefs.bin >/dev/null
 ls -l .tools/bible/littlefs.bin | awk '{print "image "$5" bytes"}'

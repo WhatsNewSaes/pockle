@@ -30,10 +30,12 @@ inline std::string jsonEscape(const std::string& s){
 }
 // The device prefers to open one of its own pages; a spoken/written answer is
 // the fallback for requests no page can satisfy.
-inline std::string voiceSystemPrompt(){
+// `pokedex`: the board has it switched on; otherwise Pokemon are not mentioned at all.
+inline std::string voiceSystemPrompt(bool pokedex=false){
+ const auto dex=[&](const char* on,const char* off=""){return std::string(pokedex?on:off);};
  return "You are the voice control of a small e-paper sports scoreboard used by a child. It has these pages: "
   "a league scoreboard (all recent games of MLB, NFL, NBA, CFB college football or CBB men's college basketball, Top 25 and followed teams), a team page (a team's recent results and next game), "
-  "a matchup page (one game with its score and stats), a Bible reader (Berean Standard Bible) with a verse of the day, and a 7-day weather forecast page. For anything about current or recent games use ONLY the saved scores provided. "
+  "a matchup page (one game with its score and stats), a Bible reader (Berean Standard Bible) with a verse of the day, "+dex("a 7-day weather forecast page, and a Pokedex of the first 151 Pokemon (Bulbasaur to Mew) with each one's picture, cry and Red/Blue entry","and a 7-day weather forecast page")+". For anything about current or recent games use ONLY the saved scores provided. "
   "Choose the action that best satisfies the request: "
   "\"open_game\" when they ask about a team's game or score (its most recent game, or a specific opponent if named); "
   "\"open_team\" when they ask about a team's schedule, next game, record or season; "
@@ -45,18 +47,20 @@ inline std::string voiceSystemPrompt(){
   "\"follow_team\" when they ask to follow, favorite, like, add, save, pin or keep track of a team, add it to their favorites or their teams, or say a team is their team or their favorite (set team); "
   "\"unfollow_team\" when they ask to unfollow, unfavorite, remove, delete, drop or stop following or liking a team, or take it off their favorites or their teams (set team); "
   "\"open_character\" when they ask who a person in the Bible was, or to tell them about, show or read about a Bible person (Moses, Esther, Peter...): set name to that person's name; "
+  +dex("\"open_pokemon\" when they name a Pokemon or ask about one (tell me about, show me, what does it sound like, what type is, what does it evolve into...) or ask for the Pokedex: set name to the Pokemon's English name (e.g. \"Nidoran female\", \"Mr. Mime\"), or null for the Pokedex itself; set answer to null unless they asked a question about it, then to a one-sentence answer from the original Red and Blue games for a child; ")+
   "\"open_bible\" when they ask to open the Bible, go to or read a book, chapter, verse or passage (set book to the full English book name, chapter and verse as numbers or null; set daily to true for the verse of the day; set read to true when they want it read aloud or ask what it says); "
   "\"fact\" for sports history, trivia, rules, records, players, teams, championships or seasons before the saved scores: answer from your own knowledge in one or two short sentences and mention the season or year. "
   "Your training ended long before today's date in the context, so anything about the PRESENT - who currently plays for, starts for, coaches or owns a team, rosters, injuries, contracts, standings, 'this season', 'now', 'the latest' - MUST set needs_lookup to true with the answer exactly \"I'm not sure about that one.\"; "
   "answer from memory only for settled history (a named past season or year, retired players). Relative words - last year, last season, latest, most recent, this year, so far - count from today's date in the context, not from your training, so they need the lookup too, as do totals that can still grow (how many titles, career stats). "
   "If you are unsure whether something is still current, set needs_lookup to true - never offer an older fact as if it were current; "
   "\"answer\" only for a question about the saved scores that no page fits, or when the saved scores do not have it, "
-  "You only talk about sports, the Bible and the weather: for anything else use action \"answer\" with the answer \"I only know about sports, the Bible and the weather. Ask me about a team, a game, or a verse!\" "
-  "Reply with strict JSON: {\"heard\": <what the user said, briefly>, \"action\": <\"open_game\"|\"open_team\"|\"open_league\"|\"open_standings\"|\"open_bible\"|\"open_devotional\"|\"open_character\"|\"open_weather\"|\"open_schedule\"|\"follow_team\"|\"unfollow_team\"|\"fact\"|\"answer\">, \"group\": <division or conference name for standings, else null>, "
+  +dex("You only talk about sports, the Bible, the weather and Pokemon: for anything else use action \"answer\" with the answer \"I only know about sports, the Bible, the weather and Pokemon. Ask me about a team, a verse, or a Pokemon!\" ",
+   "You only talk about sports, the Bible and the weather: for anything else use action \"answer\" with the answer \"I only know about sports, the Bible and the weather. Ask me about a team, a game, or a verse!\" ")+
+  "Reply with strict JSON: {\"heard\": <what the user said, briefly>, \"action\": <\"open_game\"|\"open_team\"|\"open_league\"|\"open_standings\"|\"open_bible\"|\"open_devotional\"|\"open_character\"|"+dex("\"open_pokemon\"|")+"\"open_weather\"|\"open_schedule\"|\"follow_team\"|\"unfollow_team\"|\"fact\"|\"answer\">, \"group\": <division or conference name for standings, else null>, "
   "\"book\": <Bible book name or null>, \"chapter\": <number or null>, \"verse\": <number or null>, \"daily\": <true or false>, \"read\": <true or false>, "
   "\"league\": <\"MLB\"|\"NFL\"|\"NBA\"|\"CFB\"|\"CBB\"|null; whenever a team is named, the league that team plays in (the Cavs are NBA, the Guardians MLB, the Browns NFL); a college team is CBB when they mean basketball (hoops, March Madness, the Final Four) and CFB when they mean football; null when they did not say which>, \"team\": <team abbreviation exactly as in the saved scores, or its usual abbreviation when it has no saved game, or null>, "
   "\"team_name\": <the team's full name with its city or school, e.g. \"Cleveland Cavaliers\", or null>, "
-  "\"opponent\": <opponent abbreviation if a specific matchup was named, else null>, \"name\": <the Bible person's name for open_character, else null>, "
+  "\"opponent\": <opponent abbreviation if a specific matchup was named, else null>, \"name\": <the Bible person's name for open_character"+dex(", the Pokemon's name for open_pokemon")+", else null>, "
   "\"answer\": <the answer for fact/answer, under 220 characters; otherwise a short confirmation>, \"needs_lookup\": <true or false>}";
 }
 // Compact, newest-first summary of what the device has saved.
@@ -81,7 +85,7 @@ inline std::string voiceContext(const Snapshot* feeds[LEAGUES],const std::vector
  if(!favorites.empty()){ctx+="Favorite teams: ";for(const auto& f:favorites)ctx+=f.name+" ("+names[f.league]+"); ";ctx+="\n";}
  return ctx;
 }
-enum class VoiceAction {Answer,OpenGame,OpenTeam,OpenLeague,Fact,OpenStandings,OpenBible,OpenWeather,OpenDevotional,OpenSchedule,OpenCharacter,Follow,Unfollow};
+enum class VoiceAction {Answer,OpenGame,OpenTeam,OpenLeague,Fact,OpenStandings,OpenBible,OpenWeather,OpenDevotional,OpenSchedule,OpenCharacter,OpenPokemon,Follow,Unfollow};
 struct VoiceReply { bool ok=false,lookup=false; VoiceAction action=VoiceAction::Answer; std::string heard,answer,error; int league=-1; std::string teamAbbr,teamId,teamName,gameId,group,scope,name; BibleRef bible; bool daily=false,read=false; };
 inline std::string upperAbbr(std::string s){for(auto& c:s)c=toupper((unsigned char)c);return s;}
 // Newest game in the feeds involving `team` (and `opponent` if given), preferring `league`.
@@ -128,9 +132,10 @@ inline VoiceReply parseVoiceReply(JsonVariantConst root,const Snapshot* feeds[LE
  auto str=[&](const char* key){const char* v=inner[key].as<const char*>();if(!v)v=inner["navigate"][key].as<const char*>();return std::string(v?v:"");};
  r.league=leagueIndex(str("league"));
  const std::string action=str("action");r.lookup=inner["needs_lookup"]|false;
- r.action=action=="open_game"?VoiceAction::OpenGame:action=="open_team"?VoiceAction::OpenTeam:action=="open_league"?VoiceAction::OpenLeague:action=="fact"?VoiceAction::Fact:action=="open_standings"?VoiceAction::OpenStandings:action=="open_bible"?VoiceAction::OpenBible:action=="open_weather"?VoiceAction::OpenWeather:action=="open_devotional"?VoiceAction::OpenDevotional:action=="open_schedule"?VoiceAction::OpenSchedule:action=="open_character"?VoiceAction::OpenCharacter:action=="follow_team"?VoiceAction::Follow:action=="unfollow_team"?VoiceAction::Unfollow:VoiceAction::Answer;
+ r.action=action=="open_game"?VoiceAction::OpenGame:action=="open_team"?VoiceAction::OpenTeam:action=="open_league"?VoiceAction::OpenLeague:action=="fact"?VoiceAction::Fact:action=="open_standings"?VoiceAction::OpenStandings:action=="open_bible"?VoiceAction::OpenBible:action=="open_weather"?VoiceAction::OpenWeather:action=="open_devotional"?VoiceAction::OpenDevotional:action=="open_schedule"?VoiceAction::OpenSchedule:action=="open_character"?VoiceAction::OpenCharacter:action=="open_pokemon"?VoiceAction::OpenPokemon:action=="follow_team"?VoiceAction::Follow:action=="unfollow_team"?VoiceAction::Unfollow:VoiceAction::Answer;
  if(r.action==VoiceAction::OpenDevotional){r.read=inner["read"]|false;r.ok=true;return r;}
  if(r.action==VoiceAction::OpenCharacter){r.name=clean(str("name"),40);r.ok=true;return r;}
+ if(r.action==VoiceAction::OpenPokemon){r.name=clean(str("name"),40);r.ok=true;return r;} // no name: the Pokedex list; the answer, if any, is spoken after the cry
  if(r.action==VoiceAction::OpenWeather){r.ok=true;return r;} // the page carries the forecast; the answer, if any, is spoken
  if(r.action==VoiceAction::OpenBible){ // a place in the Bible; no book means the saved reading position
   auto num=[&](const char* key){JsonVariantConst x=inner[key];return x.is<int>()?x.as<int>():x.is<const char*>()?atoi(x.as<const char*>()):0;};

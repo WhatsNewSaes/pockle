@@ -92,7 +92,7 @@ static const char* zones[]={"EST5EDT,M3.2.0,M11.1.0","CST6CDT,M3.2.0,M11.1.0","M
 static const char* zoneLabels[]={"Eastern","Central","Mountain","Pacific","UTC"};
 struct FetchRequest {int league;char date[9];bool feed;char team[12];char game[16];char away[12],home[12];bool standings;char scope[8];bool weather,update,devotional,devoSync;uint8_t book,chapter,verse;char key[96];};
 struct FetchResult {Snapshot snapshot;GameDetail detail;VoiceReply voice;Standings standings;Weather weather;int league;std::string date,team,game;bool feed=false,ok=false,stored=false,more=false,isDetail=false,isVoice=false,voiceInterim=false,isStandings=false,isWeather=false,isUpdate=false,installed=false,isDevotional=false,isDevoSync=false;std::string note;Devotional devotional;int fetched=0,code=0;};
-struct VoiceJob {uint8_t* pcm;size_t len;char favorites[400];char key[96];bool speak,warm;char say[1100];char weather[700];char voice[12];uint8_t votdBook,votdChapter,votdVerse;uint8_t readBook,readChapter,readFrom,readTo;}; // read*: a passage to read verse by verse
+struct VoiceJob {uint8_t* pcm;size_t len;char favorites[400];char key[96];bool speak,warm;char say[1100];char weather[700];char voice[12];uint8_t votdBook,votdChapter,votdVerse;uint8_t readBook,readChapter,readFrom,readTo;uint8_t cry;bool dex;}; // dex: the Pokedex is on, so voice may open it; cry: a Pokemon number whose cry plays first; read*: a passage to read verse by verse
 struct Key {int button;ButtonEvent event;};
 SET_LOOP_TASK_STACK_SIZE(16*1024); // VoiceJob copies and the renderer need more than the 8 KB default
 static std::string readFileText(const std::string& path);static int dayOfYear();static std::string bibleChapterText(int book,int chapter);static void saveBiblePos(); // Bible helpers, defined with the reader below
@@ -169,8 +169,15 @@ static bool loadStandings(int league,const std::string& scope,Standings& out){
  if(!fsOK)return false;File f=LittleFS.open(standingsPath(league,scope),"r");if(!f||f.size()>200000)return false;
  JsonDocument d;auto err=deserializeJson(d,f);f.close();Standings s;if(err||!decodeStandingsCache(d,s)||s.league!=league||s.scope!=scope)return false;out=std::move(s);return true;
 }
+// Room on the data partition for a cache of about `bytes`, keeping a margin: a full LittleFS
+// searches every block for space and can stall the network task past the watchdog. A cache is
+// only a cache: when there is no room it is not written.
+static bool fsRoomFor(size_t bytes){
+ const size_t total=LittleFS.totalBytes(),used=LittleFS.usedBytes(),free=total>used?total-used:0;
+ if(free>=bytes+384*1024)return true;Serial.printf("FS low free=%u need=%u: cache not saved\n",(unsigned)free,(unsigned)bytes);return false;
+}
 static bool saveStandings(const Standings& s){
- if(!fsOK)return false;JsonDocument d;encodeStandings(s,d);File f=LittleFS.open(standingsPath(s.league,s.scope),"w");if(!f)return false;serializeJson(d,f);f.close();return true;
+ if(!fsOK)return false;JsonDocument d;encodeStandings(s,d);if(!fsRoomFor(measureJson(d)))return false;File f=LittleFS.open(standingsPath(s.league,s.scope),"w");if(!f)return false;serializeJson(d,f);f.close();return true;
 }
 static void pruneCaches(){
  File root=LittleFS.open("/");std::vector<std::string> days,teams;
@@ -180,6 +187,7 @@ static void pruneCaches(){
 }
 static bool saveCache(const Snapshot& s){
  if(!fsOK)return false;JsonDocument d;encodeCache(s,d);String path=cachePath(s.league,s.date,s.span>0,s.team),tmp=path+".tmp";
+ if(!fsRoomFor(measureJson(d))){pruneCaches();return false;}
  File f=LittleFS.open(tmp,"w");if(!f)return false;size_t n=serializeJson(d,f);f.flush();f.close();
  if(n!=measureJson(d)){LittleFS.remove(tmp);return false;}
  if(!LittleFS.rename(tmp,path)){LittleFS.remove(tmp);return false;}pruneCaches();return true;
@@ -340,7 +348,7 @@ static VoiceReply askVoice(const VoiceJob& job){
  loadFeeds(feeds,fp,today,time(nullptr));
  std::vector<Favorite> favs;{std::string all=job.favorites;size_t p=0;while(p<all.size()){size_t q=all.find('\n',p);std::string item=all.substr(p,q==std::string::npos?std::string::npos:q-p);size_t bar=item.find('|');if(bar!=std::string::npos)favs.push_back({atoi(item.substr(0,bar).c_str()),"",item.substr(bar+1)});if(q==std::string::npos)break;p=q+1;}}
  const std::string ctx=voiceContext(fp,favs,time(nullptr),job.weather);
- const std::string head="{\"response_format\":{\"type\":\"json_object\"},\"max_tokens\":1000,\"temperature\":0.2,\"messages\":[{\"role\":\"system\",\"content\":\""+jsonEscape(voiceSystemPrompt())+"\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\""+jsonEscape(ctx+"\nThe spoken request is attached as audio.")+"\"},{\"type\":\"input_audio\",\"input_audio\":{\"format\":\"wav\",\"data\":\"";
+ const std::string head="{\"response_format\":{\"type\":\"json_object\"},\"max_tokens\":1000,\"temperature\":0.2,\"messages\":[{\"role\":\"system\",\"content\":\""+jsonEscape(voiceSystemPrompt(job.dex))+"\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\""+jsonEscape(ctx+"\nThe spoken request is attached as audio.")+"\"},{\"type\":\"input_audio\",\"input_audio\":{\"format\":\"wav\",\"data\":\"";
  const std::string tail="\"}}]}],"+voiceModelFields()+"}",tailBackup="\"}}]}],"+voiceModelFields(true)+"}"; // the models come last, so a second try only rewrites the end
  const size_t wavLen=44+job.len,b64Max=4*((wavLen+2)/3)+4;
  uint8_t* wav=(uint8_t*)heap_caps_malloc(wavLen,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
@@ -483,11 +491,29 @@ static std::string lookupFact(const std::string& question,const char* key){
  Serial.printf("LOOKUP http=%d %lums answer=\"%s\"\n",code,(unsigned long)(millis()-t),answer.c_str());
  return answer;
 }
+// One part of Pokemon n (card, plate or cry) from /dex/dex.bin, into PSRAM; the caller frees it. Null when missing.
+static uint8_t* readDexPart(int n,int part,size_t& len){
+ len=0;File f=LittleFS.open("/dex/dex.bin","r");if(!f)return nullptr;
+ uint8_t head[6];if(f.read(head,6)!=6){f.close();return nullptr;}const int count=head[4]|(head[5]<<8);std::vector<uint8_t> table(dexHeaderSize(count));memcpy(table.data(),head,6);
+ uint32_t off=0,size=0;if(count<1||f.read(table.data()+6,table.size()-6)!=(int)(table.size()-6)||!dexSlot(table.data(),table.size(),f.size(),n,part,off,size)||!f.seek(off)){f.close();return nullptr;}
+ uint8_t* out=(uint8_t*)heap_caps_malloc(size+1,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);if(!out){f.close();return nullptr;}
+ size_t got=0;while(got<size){int r=f.read(out+got,size-got);if(r<=0)break;got+=r;}f.close();
+ if(got!=size){heap_caps_free(out);return nullptr;}out[size]=0;len=size;return out;
+}
+// A Pokemon's cry (8-bit mu-law, 12 kHz), decoded into PSRAM and played through.
+static void playCry(int n){
+ if(!audio::available())return;size_t len=0;uint8_t* law=readDexPart(n,DEX_CRY,len);if(!law)return;
+ int16_t* pcm=(int16_t*)heap_caps_malloc(len*2,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+ if(pcm){for(size_t i=0;i<len;i++)pcm[i]=mulawSample(law[i]);speakState=2;speakAbort=false;
+  if(audio::playBegin(12000)){audio::playWrite((const uint8_t*)pcm,len*2);if(speakAbort)audio::playAbort();audio::playEnd();}speakState=0;}
+ Serial.printf("CRY %d bytes=%u\n",n,(unsigned)len);heap_caps_free(law);heap_caps_free(pcm);
+}
 static void voiceTask(void*){
  VoiceJob job;
  for(;;){if(xQueueReceive(voiceQueue,&job,portMAX_DELAY)!=pdTRUE)continue;
   if(job.warm){if(WiFi.status()==WL_CONNECTED)voiceConnect();continue;}
   if(job.readBook&&!job.pcm){readPassage(job.readBook,job.readChapter,job.readFrom,job.readTo,job.key,job.voice);voiceDisconnect();continue;} // a reading resumed from the page
+  if(job.cry&&!job.pcm){playCry(job.cry);if(job.say[0]&&job.key[0]&&!speakAbort)speakAnswer(job.say,job.key,job.voice);voiceDisconnect();continue;} // a Pokemon's cry, then (asked by voice) its entry
   if(job.say[0]&&!job.pcm){speakAnswer(job.say,job.key,job.voice);voiceDisconnect();continue;} // read-aloud request (devotional, USB speech test)
   FetchResult* result=new FetchResult;result->isVoice=true;result->voice=askVoice(job);heap_caps_free(job.pcm);
   if(result->voice.ok&&(result->voice.action==VoiceAction::Fact||result->voice.action==VoiceAction::Answer)&&result->voice.lookup){ // the model flagged a present-day question: ask the web
@@ -761,7 +787,7 @@ static void loadLeagueTab(){
  ui.snapshot=Snapshot{};ui.snapshot.league=ui.league;ui.snapshot.date=today;ui.snapshot.span=feedDays[ui.league];
  loadCache(ui.league,today,true,"",ui.snapshot);ui.failed=false;ui.fetching=false;
 }
-static void buildLauncher(){if(ui.tab==0)loadRecent(780-launcherScoresTop(ui)-mineHint(ui));else loadLeagueTab();}
+static void buildLauncher(){if(ui.tab==0)loadRecent(launcherBottom(ui)-launcherScoresTop(ui)-mineHint(ui));else loadLeagueTab();}
 // Reads the saved feeds to plan the next refresh wake: how long to sleep and which leagues to fetch.
 static int64_t planRefresh(int& mask){
  const std::string today=ui.clockValid?localDate(time(nullptr)):ui.date;const int64_t now=time(nullptr);
@@ -792,6 +818,14 @@ static String bibleCode="bsb";
 // than the previous book or translation (which once left the screen showing one translation
 // under another's name).
 static std::mutex bibleCacheLock;
+// zlib inflate with the decompressor's state (about 11 KB) in PSRAM: miniz's mem_to_mem keeps it on
+// the stack, which overflowed the loop task when a Pokedex card opened from the list (deep key handling).
+static size_t inflateTo(uint8_t* out,size_t outLen,const uint8_t* in,size_t inLen){
+ tinfl_decompressor* d=(tinfl_decompressor*)heap_caps_malloc(sizeof(tinfl_decompressor),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);if(!d)return 0;
+ tinfl_init(d);size_t inBytes=inLen,outBytes=outLen;
+ const tinfl_status st=tinfl_decompress(d,in,&inBytes,out,out,&outBytes,TINFL_FLAG_PARSE_ZLIB_HEADER|TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+ heap_caps_free(d);return st==TINFL_STATUS_DONE?outBytes:0;
+}
 static std::string bibleBookText(int book){
  std::lock_guard<std::mutex> guard(bibleCacheLock);
  static int cachedBook=0;static std::string cachedCode;static std::string cached;
@@ -804,7 +838,7 @@ static std::string bibleBookText(int book){
  size_t got=0;while(got<len){int n=f.read(in+got,len-got);if(n<=0)break;got+=n;}f.close();
  const uint32_t rawLen=in[0]|(in[1]<<8)|(in[2]<<16)|((uint32_t)in[3]<<24);
  uint8_t* out=(rawLen&&rawLen<2*1024*1024)?(uint8_t*)heap_caps_malloc(rawLen,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT):nullptr;
- if(out&&got==len){const size_t n=tinfl_decompress_mem_to_mem(out,rawLen,in+4,len-4,TINFL_FLAG_PARSE_ZLIB_HEADER);
+ if(out&&got==len){const size_t n=inflateTo(out,rawLen,in+4,len-4);
   if(n==rawLen){cached.assign((const char*)out,rawLen);cachedBook=book;cachedCode=code;}else Serial.printf("BIBLE inflate failed book=%d got=%u want=%u\n",book,(unsigned)n,(unsigned)rawLen);}
  heap_caps_free(out);heap_caps_free(in);return cached;
 }
@@ -834,16 +868,21 @@ static bool loadCard(const Character& light,Character& out){
  return !out.blurb.empty();
 }
 // A plate file: width, height and a text length (uint16 each), the text "credit<US>passage<US>caption", then the zlib-packed 1-bit rows (tools/build_scenes.py).
+static bool decodeScene(Scene& sc,const uint8_t* in,size_t len,size_t got,const std::string& id);
 static bool loadSceneInto(Scene& sc,const std::string& id){
  sc=Scene{};if(id.empty())return false;File f=LittleFS.open(("/scenes/"+id+".img").c_str(),"r");if(!f)return false;
  const size_t len=f.size();if(len<=6){f.close();return false;}uint8_t* in=(uint8_t*)heap_caps_malloc(len,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);if(!in){f.close();return false;}
  size_t got=0;while(got<len){int n=f.read(in+got,len-got);if(n<=0)break;got+=n;}f.close();
+ const bool ok=decodeScene(sc,in,len,got,id);heap_caps_free(in);return ok;
+}
+static bool decodeScene(Scene& sc,const uint8_t* in,size_t len,size_t got,const std::string& id){
+ sc=Scene{};if(len<=6)return false;
  const int w=in[0]|(in[1]<<8),h=in[2]|(in[3]<<8);const size_t tl=in[4]|(in[5]<<8),head=6+tl,rowBytes=(w+7)/8,raw=rowBytes*h;
- bool ok=false;if(w>0&&w<=480&&h>0&&h<=800&&got==len&&head<len){sc.bits.resize(raw);const size_t n=tinfl_decompress_mem_to_mem(sc.bits.data(),raw,in+head,len-head,TINFL_FLAG_PARSE_ZLIB_HEADER);ok=n==raw;
+ bool ok=false;if(w>0&&w<=480&&h>0&&h<=800&&got==len&&head<len){sc.bits.resize(raw);const size_t n=inflateTo(sc.bits.data(),raw,in+head,len-head);ok=n==raw;
   if(ok){sc.w=w;sc.h=h;sc.id=id;std::string t((const char*)in+6,tl);size_t a=t.find('\x1f'),b=a==std::string::npos?a:t.find('\x1f',a+1);
    sc.credit=t.substr(0,a);if(a!=std::string::npos)sc.passage=t.substr(a+1,b==std::string::npos?std::string::npos:b-a-1);if(b!=std::string::npos)sc.caption=t.substr(b+1);}
   else sc.bits.clear();}
- heap_caps_free(in);Serial.printf("SCENE %s %dx%d ok=%d\n",id.c_str(),w,h,ok);return ok;
+ Serial.printf("SCENE %s %dx%d ok=%d\n",id.c_str(),w,h,ok);return ok;
 }
 static bool loadScene(const std::string& id){return loadSceneInto(ui.scene,id);}
 // Today's picture: the devotional file's own choice, else the plate tools/pick_scenes.py chose for the day's verse (/scenes/days.json).
@@ -858,6 +897,31 @@ static bool openCharacterNamed(std::string name){ // "tell me about Moses": the 
  for(auto& ch:name)ch=tolower((unsigned char)ch);if(name.empty())return false;
  for(size_t i=0;i<ui.characters.size();i++){std::string n=ui.characters[i].name;for(auto& ch:n)ch=tolower((unsigned char)ch);if(n.find(name)!=std::string::npos||name.find(n)!=std::string::npos){ui.characterIndex=i;openCharacter();return true;}}
  return false;
+}
+// Pokedex: the index from /dex/index.json; a card, its plate and its cry are read from /dex/dex.bin when it opens.
+// Off until someone turns it on in Settings: the empty index hides the launcher bar, the pages and the voice action,
+// and frees its memory. Settings offers it only on a board that has the files.
+static void loadPokedex(){
+ std::vector<DexEntry>().swap(ui.dex);std::vector<uint8_t>().swap(ui.dexIcons);
+ ui.dexOnBoard=fsOK&&LittleFS.exists("/dex/index.json");ui.dexOn=prefs.getBool("dex",false);
+ if(!ui.dexOnBoard||!ui.dexOn){Serial.printf("POKEDEX off on_board=%d\n",ui.dexOnBoard);return;}
+ JsonDocument j;if(!deserializeJson(j,readFileText("/dex/index.json")))ui.dex=decodeDexIndex(j.as<JsonVariantConst>());
+ if(!ui.dex.empty()){File f=LittleFS.open("/dex/icons.bin","r");if(f){ui.dexIcons.resize(f.size());if(f.read(ui.dexIcons.data(),ui.dexIcons.size())!=(int)ui.dexIcons.size())ui.dexIcons.clear();f.close();}} // the list's sprites, about 43 KB
+ Serial.printf("POKEDEX %u icons=%u heap=%u\n",(unsigned)ui.dex.size(),(unsigned)ui.dexIcons.size(),ESP.getFreeHeap());
+}
+static int pendingCry=0;static std::string pendingCrySay; // queued from the loop, after the key handler, so leaving a page does not cut it off
+static void openPokemon(int index,bool cry,const std::string& say=""){
+ if(index<0||index>=(int)ui.dex.size())return;ui.dexIndex=index;ui.page=Page::Pokemon;ui.selected=0;const int n=ui.dex[index].n;
+ size_t len=0;uint8_t* card=readDexPart(n,DEX_CARD,len);JsonDocument j;
+ if(!card||deserializeJson(j,(const char*)card,len)||!decodeDexCard(j.as<JsonVariantConst>(),ui.dexCard))ui.dexCard=DexCard{};heap_caps_free(card);
+ uint8_t* plate=readDexPart(n,DEX_PLATE,len);if(!plate||!decodeScene(ui.dexArt,plate,len,len,"dex "+std::to_string(n)))ui.dexArt=Scene{};heap_caps_free(plate);
+ if(cry){pendingCry=n;pendingCrySay=say;}dirty=true;
+}
+static void queuePendingCry(){
+ if(!pendingCry||audio::playing()||audio::recording())return;
+ static VoiceJob job;memset(&job,0,sizeof(job));job.cry=pendingCry;
+ if(!pendingCrySay.empty()&&speakReplies&&!voiceKey.isEmpty()&&ui.online){snprintf(job.say,sizeof(job.say),"%s",pendingCrySay.c_str());snprintf(job.key,sizeof(job.key),"%s",voiceKey.c_str());snprintf(job.voice,sizeof(job.voice),"%s",ttsVoice.c_str());}
+ if(xQueueSend(voiceQueue,&job,0)==pdTRUE){pendingCry=0;pendingCrySay.clear();}
 }
 // Reader text size: re-paginate the open chapter and stay on the verse that was at the top.
 static void setTextSize(int size){
@@ -957,7 +1021,7 @@ static void finishVoice(){
    auto cut=trimSilence((const int16_t*)pcm,n/2,audio::SAMPLE_RATE);
    if(cut.first)memmove(pcm,pcm+cut.first*2,cut.second*2);
    Serial.printf("VOICE clip %u -> %u bytes after trimming silence\n",(unsigned)n,(unsigned)(cut.second*2));n=cut.second*2;
-   static VoiceJob job;memset(&job,0,sizeof(job));job.pcm=pcm;job.len=n;job.speak=speakReplies;snprintf(job.key,sizeof(job.key),"%s",voiceKey.c_str());snprintf(job.voice,sizeof(job.voice),"%s",ttsVoice.c_str());snprintf(job.weather,sizeof(job.weather),"%s",weatherSpeech(ui.weather).c_str());job.votdBook=ui.votd.book;job.votdChapter=ui.votd.chapter;job.votdVerse=ui.votd.verse;if(ui.devotional.valid)snprintf(job.say,sizeof(job.say),"%s",devotionalSpeech(ui.devotional).c_str());
+   static VoiceJob job;memset(&job,0,sizeof(job));job.pcm=pcm;job.len=n;job.dex=!ui.dex.empty();job.speak=speakReplies;snprintf(job.key,sizeof(job.key),"%s",voiceKey.c_str());snprintf(job.voice,sizeof(job.voice),"%s",ttsVoice.c_str());snprintf(job.weather,sizeof(job.weather),"%s",weatherSpeech(ui.weather).c_str());job.votdBook=ui.votd.book;job.votdChapter=ui.votd.chapter;job.votdVerse=ui.votd.verse;if(ui.devotional.valid)snprintf(job.say,sizeof(job.say),"%s",devotionalSpeech(ui.devotional).c_str());
    std::string favs;for(const auto& f:ui.favorites){std::string line=std::to_string(f.league)+"|"+f.name+"\n";if(favs.size()+line.size()>=sizeof(job.favorites))break;favs+=line;}
    snprintf(job.favorites,sizeof(job.favorites),"%s",favs.c_str());
    if(xQueueSend(voiceQueue,&job,0)==pdTRUE)ui.voice=VoiceState::Thinking;else{heap_caps_free(pcm);ui.voice=VoiceState::Error;ui.voiceNote="STILL BUSY WITH THE LAST QUESTION";}
@@ -1115,6 +1179,8 @@ static void goBack(){
  case Page::TextSize:ui.page=Page::BibleHome;ui.selected=5;break;
  case Page::Characters:ui.page=Page::BibleHome;ui.selected=3;break;
  case Page::Character:ui.scene=Scene{};ui.card=Character{};ui.page=Page::Characters;ui.selected=ui.characterIndex;break;
+ case Page::Pokedex:goLauncher(LAUNCH_POKEDEX);break;
+ case Page::Pokemon:pendingCry=0;ui.dexArt=Scene{};ui.dexCard=DexCard{};ui.page=Page::Pokedex;ui.selected=ui.dexIndex;break;
  case Page::Launcher:break;
  case Page::Bible:ui.page=Page::BibleHome;ui.selected=0;break;
  case Page::BibleBooks:ui.page=Page::Bible;ui.selected=0;break;
@@ -1153,12 +1219,13 @@ static void keyActionInner(const Key& k){
    if(ui.selected>0&&step==1&&ui.selected==(int)L.ids.size()){ui.listPage=0;ui.selected=0;dirty=true;return;} // past the last game: back to the bar, page 1
   }
   if(ui.page==Page::Standings){if(ui.standingsAlt>=0)std::swap(ui.standingsGroup,ui.standingsAlt);dirty=true;return;}
-  if(ui.page==Page::Launcher){const int n=launcherCount(ui);ui.selected=(ui.selected+step+n)%n;
+  if(ui.page==Page::Launcher){const int n=launcherCount(ui);do ui.selected=(ui.selected+step+n)%n;while(!launcherHas(ui,ui.selected)); // stops not showing are skipped
    if(ui.selected>=LAUNCH_TAB0&&ui.selected<LAUNCH_GEAR&&ui.selected-LAUNCH_TAB0!=ui.tab){ui.tab=ui.selected-LAUNCH_TAB0;ui.listPage=0;buildLauncher();} // landing on a tab switches the list
    dirty=true;return;}
   if(ui.page==Page::Weather)return;
   if(ui.page==Page::Schedule){ui.listPage=std::max(0,ui.listPage+step);dirty=true;return;} // the renderer clamps to the last page
   if(ui.page==Page::TextSize){setTextSize(ui.textSize+step);ui.selected=ui.textSize;dirty=true;return;} // live: the sample redraws in the new size
+  if(ui.page==Page::Pokemon&&!ui.dex.empty()){stopSpeaking();pendingCry=0;openPokemon((ui.dexIndex+step+(int)ui.dex.size())%(int)ui.dex.size(),false);return;}
   if(ui.page==Page::Character&&!ui.characters.empty()){ui.characterIndex=(ui.characterIndex+step+(int)ui.characters.size())%(int)ui.characters.size();openCharacter();return;}
   if(ui.page==Page::Bible){bibleStep(step);return;}
   if(ui.page==Page::BibleBooks){ui.bible.pick=(ui.bible.pick+step+BIBLE_BOOKS)%BIBLE_BOOKS;dirty=true;return;}
@@ -1176,7 +1243,7 @@ static void keyActionInner(const Key& k){
    dirty=true;return;
   }
   else {int count=1;switch(ui.page){case Page::Home:count=HOME_ALL_ROW+(int)ui.recent.size();break;case Page::Games:{count=visibleGames(ui).size()+1;if(!ui.filter.empty()){int d=-1,c=-1;if(ui.standings.league==ui.league)teamGroups(ui.standings,ui.filter,d,c);count+=(d>=0||c>=0)?(d>=0?1:0)+(c>=0?1:0):1;}}break;
-   case Page::Standings:count=ui.standingsAlt>=0?2:1;break;case Page::BibleHome:count=6;break;case Page::TextSize:count=3;break;case Page::Characters:count=std::max(1,(int)ui.characters.size());break;case Page::Devotional:count=devotionalLayout(ui).scrolls+3;break;case Page::Update:count=1;break;case Page::Detail:count=3;break;case Page::Settings:count=9;break;case Page::Translation:count=std::max(1,(int)ui.translations.size());break;break;default:break;}ui.selected=(ui.selected+step+count)%count;
+   case Page::Standings:count=ui.standingsAlt>=0?2:1;break;case Page::BibleHome:count=6;break;case Page::TextSize:count=3;break;case Page::Characters:count=std::max(1,(int)ui.characters.size());break;case Page::Pokedex:count=std::max(1,(int)ui.dex.size());break;case Page::Devotional:count=devotionalLayout(ui).scrolls+3;break;case Page::Update:count=1;break;case Page::Detail:count=3;break;case Page::Settings:count=settingsCount(ui);break;case Page::Translation:count=std::max(1,(int)ui.translations.size());break;break;default:break;}ui.selected=(ui.selected+step+count)%count;
    if(ui.page==Page::Home&&ui.selected<HOME_TABS&&ui.selected!=ui.tab){ui.tab=ui.selected;buildRecent();} // landing on a tab switches the list (the gear does not)
    if(ui.page==Page::Games&&!ui.filter.empty()&&ui.selected==0)ui.selected=step>0?std::min(1,count-1):count-1; // team pages skip the phantom header slot
   }
@@ -1211,12 +1278,14 @@ static void keyActionInner(const Key& k){
   else {auto ids=visibleGames(ui);if(ui.selected<=(int)ids.size()){ui.gameIndex=ids[ui.selected-1];ui.page=Page::Detail;ui.selected=0;}}break;
  case Page::Date:ui.date=shiftDate(ui.date,ui.dateOffset);ui.feed=false;followToday=ui.clockValid&&ui.date==localDate(time(nullptr));ui.page=Page::Games;loadView();break;
  case Page::Detail:if(ui.selected>0&&ui.gameIndex<(int)ui.snapshot.games.size()){Game g=ui.snapshot.games[ui.gameIndex];openTeam(ui.selected==1?g.away:g.home,Page::Detail,g.id);}break;
- case Page::Settings:if(ui.selected==0){wifiFromLauncher=false;startAP();}else if(ui.selected==1){upcomingForce=ALL_LEAGUES;nextFetch=0;for(int l=0;l<LEAGUES;l++)leagueFetched[l]=0;goHome();} // scores and the schedule aheadelse if(ui.selected==2)sleepScreen();else if(ui.selected==3){speakReplies=!speakReplies;prefs.putBool("speak",speakReplies);ui.speak=speakReplies;}else if(ui.selected==4){darkMode=!darkMode;prefs.putBool("dark",darkMode);ui.dark=darkMode;}else if(ui.selected==5){nightSleep=!nightSleep;prefs.putBool("night",nightSleep);ui.nightSleep=nightSleep;}
+ case Page::Settings:if(ui.selected==0){wifiFromLauncher=false;startAP();}else if(ui.selected==1){upcomingForce=ALL_LEAGUES;nextFetch=0;for(int l=0;l<LEAGUES;l++)leagueFetched[l]=0;goHome();}
+  else if(ui.selected==2)sleepScreen();else if(ui.selected==3){speakReplies=!speakReplies;prefs.putBool("speak",speakReplies);ui.speak=speakReplies;}else if(ui.selected==4){darkMode=!darkMode;prefs.putBool("dark",darkMode);ui.dark=darkMode;}else if(ui.selected==5){nightSleep=!nightSleep;prefs.putBool("night",nightSleep);ui.nightSleep=nightSleep;}
   else if(ui.selected==6){ // next voice, saved, and a sample line in it
    ttsVoice=TTS_VOICES[(ttsVoiceIndex(ttsVoice.c_str())+1)%TTS_VOICE_COUNT];prefs.putString("voice",ttsVoice);ui.ttsVoice=ttsVoice.c_str();
    if(!voiceKey.isEmpty()&&!audio::playing()){static VoiceJob job;memset(&job,0,sizeof(job));std::string name=ttsVoice.c_str();name[0]=toupper(name[0]);snprintf(job.say,sizeof(job.say),"Hi, I'm %s. Bears twenty seven, Eagles seven. For God so loved the world.",name.c_str());snprintf(job.key,sizeof(job.key),"%s",voiceKey.c_str());snprintf(job.voice,sizeof(job.voice),"%s",ttsVoice.c_str());snprintf(job.voice,sizeof(job.voice),"%s",ttsVoice.c_str());xQueueSend(voiceQueue,&job,0);}}
   else if(ui.selected==7){translationFrom=Page::Settings;translationFromSel=7;ui.page=Page::Translation;ui.selected=0;for(size_t i=0;i<ui.translations.size();i++)if(ui.translations[i].code==bibleCode.c_str())ui.selected=i;}
-  else requestUpdate(true);break;
+  else if(ui.selected==8)requestUpdate(true);
+  else if(ui.selected==9){prefs.putBool("dex",!prefs.getBool("dex",false));loadPokedex();ui.dexIndex=0;}break;
  case Page::Translation:if(ui.selected<(int)ui.translations.size())setTranslation(ui.translations[ui.selected].code);ui.page=translationFrom;ui.selected=translationFromSel;break;
  case Page::Wifi:if(!ui.ap)startAP();break;
  case Page::Launcher:
@@ -1224,6 +1293,7 @@ static void keyActionInner(const Key& k){
   else if(ui.selected==LAUNCH_WEATHER){ui.page=Page::Weather;if(!ui.weather.valid)nextWeather=0;}
   else if(ui.selected==LAUNCH_BIBLE)openDevotionalPage(); // the Bible row opens today's devotional; BIBLE on that page opens the reader home
   else if(ui.selected==LAUNCH_GEAR){ui.page=Page::Settings;ui.selected=0;}
+  else if(ui.selected==LAUNCH_POKEDEX){ui.page=Page::Pokedex;ui.selected=std::min(ui.dexIndex,std::max(0,(int)ui.dex.size()-1));}
   else{ui.tab=ui.selected-LAUNCH_TAB0;ui.listPage=0;goHome();if(ui.tab==0){if(!ui.recent.empty())ui.selected=HOME_ALL_ROW;}else ui.selected=HOME_NEXT;} // straight into the list
   break;
  case Page::BibleHome:if(ui.selected==1)openBible(BibleRef{});else if(ui.selected==0)openDevotionalPage();else if(ui.selected==2){ui.bible.pick=ui.bible.book-1;ui.page=Page::BibleBooks;ui.selected=0;}
@@ -1231,6 +1301,8 @@ static void keyActionInner(const Key& k){
   else if(ui.selected==4){translationFrom=Page::BibleHome;translationFromSel=4;ui.page=Page::Translation;ui.selected=0;for(size_t i=0;i<ui.translations.size();i++)if(ui.translations[i].code==bibleCode.c_str())ui.selected=i;}
   else{loadSample();ui.page=Page::TextSize;ui.selected=ui.textSize;}break;
  case Page::Characters:if(!ui.characters.empty()){ui.characterIndex=ui.selected;openCharacter();}break;
+ case Page::Pokedex:if(!ui.dex.empty())openPokemon(ui.selected,false);break; // opening a card is silent: HEAR on the card plays the cry and reads the entry
+ case Page::Pokemon:if(ui.dexCard.valid()&&!audio::playing()){pendingCry=ui.dexCard.n;pendingCrySay=dexSpeech(ui.dexCard);}break; // the cry, then the entry read aloud
  case Page::Character:if(!ui.card.passages.empty()){BibleRef r=parseBibleRef(ui.card.passages[0]);if(r.valid())openBible(r);}break;
  case Page::TextSize:ui.page=Page::BibleHome;ui.selected=5;break;
  case Page::Devotional:{const int btn=ui.selected-devotionalLayout(ui).scrolls; // below the buttons while scrolling: a press scrolls on
@@ -1265,6 +1337,12 @@ static void handleResults(){
     if(ui.returnPage==Page::Launcher)buildLauncher();else if(ui.returnPage==Page::Home)buildRecent();
     Serial.printf("VOICE %s %s (%s) changed=%d following=%u\n",v.action==VoiceAction::Follow?"follow":"unfollow",v.teamName.c_str(),v.teamId.c_str(),(int)changed,(unsigned)ui.favorites.size());}
    else if(v.action==VoiceAction::OpenDevotional){ui.voice=VoiceState::Idle;openDevotionalPage();Serial.println("VOICE opened devotional");}
+   else if(v.action==VoiceAction::OpenPokemon){
+    const int i=v.name.empty()?-2:findPokemon(ui.dex,v.name);
+    if(ui.dex.empty()){ui.voice=VoiceState::Answer;ui.voiceHeard=v.heard;ui.voiceAnswer=ui.dexOnBoard?"The Pokedex is off. Turn it on in Settings.":"The Pokedex isn't loaded on this board yet.";}
+    else if(i==-2){ui.voice=VoiceState::Idle;ui.page=Page::Pokedex;ui.selected=std::min(ui.dexIndex,(int)ui.dex.size()-1);Serial.println("VOICE opened pokedex");}
+    else if(i<0){ui.voice=VoiceState::Answer;ui.voiceHeard=v.heard;ui.voiceAnswer="My Pokedex only has the first 151 Pokemon, Bulbasaur to Mew.";}
+    else{ui.voice=VoiceState::Idle;openPokemon(i,true,"");pendingCrySay=v.answer.empty()?dexSpeech(ui.dexCard):v.answer;Serial.printf("VOICE opened pokemon %s\n",ui.dex[i].name.c_str());}}
    else if(v.action==VoiceAction::OpenCharacter){if(openCharacterNamed(v.name)){ui.voice=VoiceState::Idle;Serial.printf("VOICE opened character %s\n",v.name.c_str());}else{ui.voice=VoiceState::Answer;ui.voiceHeard=v.heard;ui.voiceAnswer="I don't have a card for "+v.name+" yet.";}}
    else if((v.action==VoiceAction::OpenSchedule||v.action==VoiceAction::OpenLeague)&&!inSeason(v.league,time(nullptr))){ // MLB and college basketball share a tab; the one out of season has no scoreboard
     ui.voice=VoiceState::Answer;ui.voiceHeard=v.heard;ui.voiceLeague=-1;ui.voiceTeamId.clear();
@@ -1373,6 +1451,7 @@ static void serialControl(){
  if(ch=='Y'){prefs.putLong64("devosync",0);nextDevoSync=0;Serial.println("DEVOSYNC requested");}
  if(ch=='U'){requestUpdate(true);Serial.println("UPDATE check requested");}
  if(ch=='W'){nextWeather=0;Serial.printf("WEATHER requested (cached: %s)\n",weatherSpeech(ui.weather).c_str());}
+ if(ch=='Q'){String v=Serial.readStringUntil('\n');v.trim();const int i=findPokemon(ui.dex,v.c_str());if(i>=0){openPokemon(i,true);pendingCrySay=dexSpeech(ui.dexCard);}lastKeyAt=millis();Serial.printf("POKEMON %s %s art=%dx%d\n",i>=0?"open":"unknown",v.c_str(),ui.dexArt.w,ui.dexArt.h);return;}
  if(ch=='C'){String v=Serial.readStringUntil('\n');v.trim();const bool ok=openCharacterNamed(v.c_str());lastKeyAt=millis();dirty=true;Serial.printf("CHARACTER %s %s scene=%s %dx%d\n",ok?"open":"unknown",v.c_str(),ui.scene.id.c_str(),ui.scene.w,ui.scene.h);return;}
  if(ch=='J'){openDevotionalPage();lastKeyAt=millis();dirty=true;Serial.printf("DEVOTIONAL page scene=%s %dx%d\n",ui.dayScene.id.c_str(),ui.dayScene.w,ui.dayScene.h);return;}
  if(ch=='z'){keyAction({3,ButtonEvent::Hold});keyAction({3,ButtonEvent::ReleaseHold});} // a BOOT hold: sleep now
@@ -1410,7 +1489,7 @@ void setupApp(){
  {const uint32_t pos=prefs.getUInt("bible",0);BibleRef r;r.book=(pos>>16)&255;r.chapter=(pos>>8)&255;if(r.valid()){loadBibleChapter(r.book,r.chapter);ui.bible.page=std::min((int)(pos&255),std::max(0,(int)ui.bible.pages.size()-1));}else loadBibleChapter(43,1);}
  loadVerseOfDay();
  {Devotional d;if(decodeDevotional(prefs.getString("devo","").c_str(),d))ui.devotional=d;}
- bibleCode=prefs.getString("bibletr","bsb");loadTranslations();loadCharacters();refreshDevotionalVerse();
+ bibleCode=prefs.getString("bibletr","bsb");loadTranslations();loadCharacters();loadPokedex();refreshDevotionalVerse();
  loadVerseOfDay(); // again, now that the cached devotional can name the verse
  {Weather w;if(decodeWeatherCache(prefs.getString("weather","").c_str(),w))ui.weather=w;nextWeather=(w.valid&&time(nullptr)-w.fetched<=3000)?1:0;} // a fresh cache waits until it is stale; 0 forces a fetch
  ui.date=ui.clockValid?localDate(time(nullptr)):prefs.getString("lastDate","").c_str();
@@ -1444,6 +1523,7 @@ void setupApp(){
 }
 void loopApp(){
  uint32_t now=millis();
+ if(pendingCry)queuePendingCry();
  if(beginAt&&(int32_t)(now-beginAt)>=0){beginAt=0;WiFi.disconnect(false,false);WiFi.begin(ssid.c_str(),password.c_str());}
  bool connected=WiFi.status()==WL_CONNECTED;
  if(connectionPending&&!beginAt&&connected){connectionPending=false;connectionFailed=false;connectedAt=now;}

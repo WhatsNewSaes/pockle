@@ -32,6 +32,12 @@ A small e-paper companion for a kid's desk: the day's Bible verse and devotional
 - Cards for the people of the Bible, Adam and Eve to Priscilla and Aquila: a picture, who they were, three facts to remember, and the passage to read
 - Written as Markdown files in `characters/`; "tell me about Esther" opens her card by voice
 
+**Pokedex** (home boards only)
+- The first 151 Pokemon, Bulbasaur to Mew, in a list with each one's Game Boy sprite
+- Each card: the official artwork as a 1-bit picture, types (as in Red and Blue), height, weight, the Red/Blue entry, what it is weak to and strong against on the Red/Blue type chart, how hard it is to catch, where to find it in Red, Blue and Yellow, and its evolutions as sprites
+- Press to hear its cry, then the entry read aloud; "tell me about Pikachu" opens the card by voice; off until you switch POKEDEX on in Settings (offered only on a board that has the files), which adds a POKEDEX bar to the launcher
+- Built from PokeAPI on your Mac with `tools/build_pokedex.py` and loaded with `tools/upload_bible.sh`; the artwork, cries and entries belong to Nintendo, so they are never committed or released
+
 **Sports scores**
 - NFL, NBA, college football, and a seasonal tab: men's college basketball from November 1 to April 8, MLB the rest of the year
 - Every scoreboard reads as a timeline: LIVE, then UP NEXT (soonest first, with kickoff times), then RESULTS — so after the week's last game you see the coming slate without any extra clicks

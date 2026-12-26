@@ -10,18 +10,20 @@
 #include "Devotional.h"
 #include "Core.h"
 #include "Voice.h"
+#include "Pokedex.h"
 #include "TeamLogos.h"
 #include "qrcodegen.h"
 namespace retro {
-enum class Page {Home,Games,Detail,Date,Settings,Wifi,Voice,Standings,Bible,BibleBooks,BibleChapters,Launcher,BibleHome,Weather,Update,Devotional,Translation,TextSize,Schedule,Characters,Character};
+enum class Page {Home,Games,Detail,Date,Settings,Wifi,Voice,Standings,Bible,BibleBooks,BibleChapters,Launcher,BibleHome,Weather,Update,Devotional,Translation,TextSize,Schedule,Characters,Character,Pokedex,Pokemon};
 // A Bible character card (characters/out/index.json) and the scene plate it shows (scenes/out/<id>.img).
 struct Character { std::string id,name,scene,blurb; std::vector<std::string> bullets,passages; };
 struct Scene { std::vector<uint8_t> bits; int w=0,h=0; std::string id,credit,passage,caption; };
 // A translation installed on the data partition (/bible/<code>/), from /bible/index.json.
 struct Translation { std::string code,name,shortName,license,blurb,closest; };
 // The launcher is the first screen: the verse of the day (press: the Bible) over the latest scores (press: the sports scoreboard).
-// Launcher selections: the weather strip, the Bible row, the five score tabs, and the settings gear.
-constexpr int LAUNCH_WEATHER=0,LAUNCH_BIBLE=1,LAUNCH_TAB0=2,LAUNCH_GEAR=7,LAUNCH_COUNT=8;
+// Launcher selections: the weather strip, the Bible row, the five score tabs, the settings gear, and the
+// POKEDEX bar along the bottom (only while /dex is loaded).
+constexpr int LAUNCH_WEATHER=0,LAUNCH_BIBLE=1,LAUNCH_TAB0=2,LAUNCH_GEAR=7,LAUNCH_POKEDEX=8,LAUNCH_COUNT=9;
 constexpr int LAUNCH_WIFI=LAUNCH_COUNT,LAUNCH_WIFI_H=68; // the CONNECT TO WI-FI banner across the top, only while UI::wifiPrompt is set: the stop above the weather strip (the rocker wraps to it from the gear)
 // Sports Home selections: tabs 0-4 (ALL, four leagues), the gear, then the rows.
 constexpr int HOME_TABS=5,HOME_GEAR=5,HOME_ALL_ROW=6,HOME_PREV=6,HOME_NEXT=7,HOME_ROW=8;
@@ -48,7 +50,7 @@ struct UI {
  std::vector<RecentGame> recent;int tab=0,listPage=0,battery=-1;bool detailFromHome=false,dark=false,nightSleep=true;
  // Standings for the current league; the page shows `standingsGroup`, up/down flips to `standingsAlt` (-1 = none).
  Standings standings;int standingsGroup=-1,standingsAlt=-1;bool standingsLoading=false;std::string standingsWant; /* 0 = all sports, 1..4 = league+1 */ bool speak=true;VoiceState voice=VoiceState::Idle;std::string voiceHeard,voiceAnswer,voiceNote,voiceTeamId,voiceTeamName;int voiceLeague=-1;
- BibleView bible;BibleRef votd;std::string votdText;Weather weather;std::string updateNote,version;Devotional devotional;bool devotionalLoading=false;int speaking=0;std::string ttsVoice="alloy";std::vector<Translation> translations;std::string bibleCode="bsb";int textSize=1;std::vector<Character> characters;int characterIndex=0;Character card;Scene scene,dayScene;std::string sample; // John 3:16-18 in the current translation, for the size preview // 0 idle, 1 fetching speech, 2 playing
+ BibleView bible;BibleRef votd;std::string votdText;Weather weather;std::string updateNote,version;Devotional devotional;bool devotionalLoading=false;int speaking=0;std::string ttsVoice="alloy";std::vector<Translation> translations;std::string bibleCode="bsb";int textSize=1;std::vector<Character> characters;int characterIndex=0;Character card;Scene scene,dayScene;std::vector<DexEntry> dex;std::vector<uint8_t> dexIcons;int dexIndex=0;bool dexOnBoard=false,dexOn=false;DexCard dexCard;Scene dexArt;std::string sample; // John 3:16-18 in the current translation, for the size preview // 0 idle, 1 fetching speech, 2 playing
 };
 // Launcher geometry shared by the renderer and the recent-games builder: the
 // verse takes up to seven lines, the SPORTS bar follows, rows fill the rest.
@@ -73,7 +75,11 @@ inline DevoLayout devotionalLayout(const UI& u){
 inline std::vector<std::string> launcherVerseLines(const UI& u){return u.votd.valid()?wrapWidth(u.votdText,readWidth,456,7):std::vector<std::string>{};}
 inline int launcherSportsBar(const UI& u){return (u.wifiPrompt?LAUNCH_WIFI_H:0)+110+std::max(1,(int)launcherVerseLines(u).size())*READ_LINE;}
 inline int launcherScoresTop(const UI& u){return launcherSportsBar(u)+48;}
-inline int launcherCount(const UI& u){return LAUNCH_COUNT+(u.wifiPrompt?1:0);}
+inline int launcherCount(const UI& u){return LAUNCH_COUNT+1;} // every stop; launcherHas says which are showing
+inline int settingsCount(const UI& u){return u.dexOnBoard?10:9;} // the POKEDEX switch is last, and only on a board that has its files
+inline bool launcherHas(const UI& u,int sel){return sel==LAUNCH_WIFI?u.wifiPrompt:sel==LAUNCH_POKEDEX?!u.dex.empty():sel>=0&&sel<LAUNCH_COUNT;}
+// The scores end above the POKEDEX bar when it is there.
+inline int launcherBottom(const UI& u){return u.dex.empty()?780:732;}
 inline std::vector<int> visibleGames(const UI& u){std::vector<int> a;for(size_t i=0;i<u.snapshot.games.size();i++)if(matches(u.snapshot.games[i],u.filter))a.push_back(i);return a;}
 inline bool isFavorite(const UI& u,const Team& t){for(const auto& f:u.favorites)if(f.league==u.league&&f.id==t.id)return true;return false;}
 // The MINE tab shows every league until a team is followed; a line above the list says how.
@@ -90,7 +96,7 @@ struct GamesLayout {
 inline GamesLayout layoutGames(const UI& u){
  GamesLayout L;int y=u.online?20:86;L.team=!u.filter.empty();L.feedLeague=u.feed&&!L.team;
  if(u.page==Page::Home){L.top=68;L.avail=768-L.top;} // league tab on Home: the list starts right under the tab row
- else if(u.page==Page::Launcher){L.top=launcherScoresTop(u);L.avail=780-L.top;} // launcher: under the verse and the tab strip
+ else if(u.page==Page::Launcher){L.top=launcherScoresTop(u);L.avail=launcherBottom(u)-L.top;} // launcher: under the verse and the tab strip
  else{L.top=L.team?y+76:L.feedLeague?y+50:y+78;L.avail=(L.team?620:768)-L.top;}
  // Live games first, then what is next, then results; section headers when there is more than one
  // section, with football's week dividers inside the sections.
@@ -147,6 +153,10 @@ class Renderer {
    default:for(int i=0;i<3;i++)c.fillRect(cx+(-10+(i==1?3:0))*s,cy+(-5+i*5)*s,(i==1?14:20)*s,s,ink);break;
   }
  }
+ // A Poke Ball, radius r centred on (cx,cy): top half filled, a band and a button across the middle.
+ void pokeball(int cx,int cy,int r,int ink){const int paper=ink?0:1;c.fillCircle(cx,cy,r,ink);c.fillCircle(cx,cy,r-2,paper);
+  for(int yy=-r+2;yy<0;yy++){const int half=int(std::sqrt(double((r-2)*(r-2)-yy*yy)));c.drawFastHLine(cx-half,cy+yy,2*half+1,ink);}
+  c.fillRect(cx-r,cy-1,2*r+1,3,ink);c.fillCircle(cx,cy,r/3+1,ink);c.fillCircle(cx,cy,r/3-1,paper);}
  // The score tabs and the settings gear; `cursor` is 0-4 for a tab, 5 for the gear, -1 for none.
  // A five-point star, filled: the followed-teams tab.
  void star(int cx,int cy,int r,int ink){int px[10],py[10];for(int i=0;i<10;i++){const double a=-1.5707963+i*0.6283185;const double rr=i%2?r*0.42:r;px[i]=cx+int(std::round(rr*cos(a)));py[i]=cy+int(std::round(rr*sin(a)));}
@@ -407,10 +417,12 @@ class Renderer {
    center(138,"PICK A GAME DAY",3);center(302,prettyDate(shiftDate(u.date,u.dateOffset)),4);
    center(405,"UP / DOWN: CHANGE DAY",2);center(451,"PRESS: SHOW GAMES",2);center(493,"BOOT: CANCEL",2);center(580,"UP TO 30 DAYS EITHER WAY",2);
   }else if(u.page==Page::Settings){
-   center(90,"LOCKER ROOM",3);row(140,"CONNECT / CHANGE WI-FI",u.selected==0);row(196,"REFRESH SAVED SCORES",u.selected==1);row(252,"SLEEP DISPLAY",u.selected==2);
-   row(308,std::string("SPOKEN REPLIES: ")+(u.speak?"ON":"OFF"),u.selected==3);row(364,std::string("DARK MODE: ")+(u.dark?"ON":"OFF"),u.selected==4);
-   row(420,std::string("SLEEP 11PM-6:30AM: ")+(u.nightSleep?"ON":"OFF"),u.selected==5);row(476,"VOICE: "+upperText(u.ttsVoice)+"  (PRESS TO HEAR)",u.selected==6);
-   row(532,"BIBLE VERSION: "+upperText(u.bibleCode),u.selected==7);row(588,"CHECK FOR UPDATES  (v"+u.version+")",u.selected==8);
+   const int up=u.dexOnBoard?56:0; // the tenth row takes the space above the title
+   center(90-up,"LOCKER ROOM",3);row(140-up,"CONNECT / CHANGE WI-FI",u.selected==0);row(196-up,"REFRESH SAVED SCORES",u.selected==1);row(252-up,"SLEEP DISPLAY",u.selected==2);
+   row(308-up,std::string("SPOKEN REPLIES: ")+(u.speak?"ON":"OFF"),u.selected==3);row(364-up,std::string("DARK MODE: ")+(u.dark?"ON":"OFF"),u.selected==4);
+   row(420-up,std::string("SLEEP 11PM-6:30AM: ")+(u.nightSleep?"ON":"OFF"),u.selected==5);row(476-up,"VOICE: "+upperText(u.ttsVoice)+"  (PRESS TO HEAR)",u.selected==6);
+   row(532-up,"BIBLE VERSION: "+upperText(u.bibleCode),u.selected==7);row(588-up,"CHECK FOR UPDATES  (v"+u.version+")",u.selected==8);
+   if(u.dexOnBoard)row(644-up,std::string("POKEDEX: ")+(u.dexOn?"ON":"OFF"),u.selected==9);
    center(680,(u.battery>=0?"BATTERY "+std::to_string(u.battery)+"%  -  ":std::string())+(u.storage?"SCORES SAVED":"STORAGE ERROR"),2);center(724,u.clockValid?stamp(u.now):"CONNECT WI-FI TO SET CLOCK",2);
   }else if(u.page==Page::TextSize){ // three sizes across the top, a live sample of scripture beneath
    bold(12,22,"TEXT SIZE",2);c.drawFastHLine(12,46,456,0);
@@ -440,6 +452,53 @@ class Renderer {
     for(const auto& line:wrapWidth(ch.blurb,readWidth,456,8)){if(y>640)break;read(12,y,line);y+=READ_LINE;}y+=8;
     for(const auto& b:ch.bullets){if(y>660)break;c.fillRect(14,y+9,6,6,0);for(const auto& line:wrapWidth(b,readWidth,430,2)){read(30,y,line);y+=READ_LINE;}y+=4;}
     if(!ch.passages.empty())row(732,"READ "+upperText(ch.passages[0]),true);
+   }
+  }else if(u.page==Page::Pokedex){ // the list: number, name and sprite, twelve to a page, a rule between rows
+   pokeball(24,34,12,0);bold(46,22,"POKEDEX",2);c.drawFastHLine(12,46,456,0);
+   const int per=12,pages=std::max(1,(int(u.dex.size())+per-1)/per),page=std::min(u.selected/per,pages-1);
+   {std::string pg=std::to_string(page+1)+"/"+std::to_string(pages);text(468-int(pg.size())*12,22,pg,2);}
+   for(int i=page*per;i<(int)u.dex.size()&&i<(page+1)*per;i++){const int y=50+(i-page*per)*62,sel=u.selected==i,ink=sel?1:0;
+    if(i+1<(page+1)*per&&i+1<(int)u.dex.size())c.drawFastHLine(12,y+61,456,0);if(sel)c.fillRect(74,y,394,61,0);
+    int s=0;if(const uint8_t* icon=dexIcon(u.dexIcons,u.dex[i].n,s))c.drawBitmap(20,y+(61-s)/2,icon,s,s,0); // its Game Boy sprite first, never inverted: the highlight covers the name and number
+    bold(86,y+23,upperText(u.dex[i].name),2,ink);const std::string num=dexNumber(u.dex[i].n);text(458-int(num.size())*12,y+23,num,2,ink);}
+   if(u.dex.empty())center(300,"NO POKEDEX LOADED",2);
+  }else if(u.page==Page::Pokemon){ // one card: artwork, name and types, the Red/Blue entry, matchups, catching, where to find it, evolutions
+   const DexCard& d=u.dexCard;
+   if(!d.valid())center(360,"CARD MISSING",3);
+   else{
+    if(u.dexArt.w>0&&!u.dexArt.bits.empty())c.drawBitmap((480-u.dexArt.w)/2,10,u.dexArt.bits.data(),u.dexArt.w,u.dexArt.h,0);
+    bold(12,14,dexNumber(d.n),3);{std::string pg=std::to_string(u.dexIndex+1)+"/"+std::to_string(u.dex.size());text(468-int(pg.size())*12,18,pg,2);}
+    int y=302;bold(12,y,upperText(d.name),4,0,12);
+    {int x=468;for(int i=(int)d.types.size()-1;i>=0;i--){const std::string t=d.types[i];const int w=int(t.size())*12+16;x-=w;c.fillRoundRect(x,y+2,w,28,6,0);text(x+8,y+9,t,2,1);x-=6;}} // type pills, right-aligned
+    y+=40;read(12,y,d.genus);{const std::string hw="HT "+d.ht+"   WT "+d.wt;text(468-int(hw.size())*12,y+6,hw,2,0,24);}
+    y+=34;c.drawFastHLine(12,y,456,0);y+=8;
+    for(const auto& line:wrapWidth(d.flavor,readWidth,456,4)){read(12,y,line);y+=READ_LINE;}
+    // What a player can use: matchups on the Red/Blue chart, how hard it is to catch, where to find it, the evolution line.
+    y=500;const int lx=12,vx=110;
+    auto chips=[&](int cy,const std::vector<std::pair<std::string,int>>& items){ // small type chips; a 4x weakness is filled
+     if(items.empty()){small(vx,cy+3,"NOTHING");return;}
+     int x=vx;for(const auto& [t,m]:items){const std::string label=m>=4?t+" x4":t;const int w=smallWidth(label)+14;if(x+w>468)break;
+      if(m>=4)c.fillRoundRect(x,cy,w,22,6,0);else c.drawRoundRect(x,cy,w,22,6,0);small(x+7,cy+3,label,m>=4?1:0);x+=w+6;}};
+    small(lx,y+3,"WEAK TO");chips(y,d.weak);y+=30;
+    {std::vector<std::pair<std::string,int>> st;for(const auto& t:d.strong)st.push_back({t,2});small(lx,y+3,"STRONG VS");chips(y,st);}y+=30;
+    {small(lx,y+3,"CATCH");const int level=d.catchRate>=150?4:d.catchRate>=75?3:d.catchRate>=30?2:1; // a meter: four boxes for easy, one for very hard
+     for(int i=0;i<4;i++){const int bx=vx+i*22;if(i<level)c.fillRect(bx,y+4,18,14,0);else c.drawRect(bx,y+4,18,14,0);}
+     bold(vx+96,y+3,d.catchWord,2);
+     if(!d.legend.empty()){const int w=int(d.legend.size())*12+16;c.fillRoundRect(468-w,y,w,24,6,0);text(468-w+8,y+5,d.legend,2,1);}}
+    y+=32;small(lx,y,"FIND IT");
+    for(const auto& line:wrapWidth(d.find,[&](const std::string& t){return smallWidth(t);},468-vx,3)){small(vx,y,line,0,468-vx);y+=17;}
+    y=std::max(y+6,640);small(lx,y,"EVOLUTION");
+    if(d.chain.empty())small(vx,y,"DOES NOT EVOLVE");
+    else{ // each stage's sprites with how it is reached beneath, arrows between stages, the card's own Pokemon boxed
+     struct Col{int n,w;std::string how;bool arrow;};std::vector<Col> cols;int total=0;
+     for(size_t si=0;si<d.chain.size();si++)for(size_t k=0;k<d.chain[si].size();k++){const auto& [n,h]=d.chain[si][k];const int w=std::max(52,smallWidth(h)+6);cols.push_back({n,w,h,si>0&&k==0});total+=w+(si>0&&k==0?22:6);}
+     int x=std::max(12,12+(456-total)/2);const int sy=y+20; // on its own line, centered across the card
+     for(const auto& col:cols){if(col.arrow){text(x+4,sy+16,">",2);x+=22;}
+      const int cx=x+col.w/2;int sz=0;if(const uint8_t* icon=dexIcon(u.dexIcons,col.n,sz))c.drawBitmap(cx-sz/2,sy,icon,sz,sz,0);
+      if(col.n==d.n)c.drawRoundRect(cx-28,sy-2,56,52,6,0);
+      if(!col.how.empty())small(cx-smallWidth(col.how)/2,sy+52,col.how);x+=col.w+6;}
+    }
+    row(740,"HEAR "+upperText(d.name),true); // the cry, then the entry read aloud
    }
   }else if(u.page==Page::Schedule){ // upcoming games only, soonest first, grouped by day; up/down pages
    std::vector<int> ids;for(size_t i=0;i<u.snapshot.games.size();i++)if(u.snapshot.games[i].state=="pre")ids.push_back(i);
@@ -551,7 +610,10 @@ class Renderer {
    }
    tabStrip(launcherSportsBar(u),u.tab,u.selected>=LAUNCH_TAB0?u.selected-LAUNCH_TAB0:-1,u.now); // press a tab to open its scoreboard
    if(u.tab==0)recentList(u,launcherScoresTop(u),-1);else leaguePage(u);
-   if(!u.online)small(380,776,"WI-FI OFF");
+   if(!u.dex.empty()){ // the Pokedex door along the bottom
+    const bool sel=u.selected==LAUNCH_POKEDEX;const int y=740,ink=sel?1:0;c.fillRect(12,y,456,40,sel?0:1);c.drawRect(12,y,456,40,0);
+    pokeball(36,y+20,13,ink);bold(60,y+12,"POKEDEX",2,ink);text(468-12-6*12,y+12,"OPEN >",2,ink);}
+   if(!u.online)small(380,u.dex.empty()?776:784,"WI-FI OFF");
   }else if(u.page==Page::Weather){ // now, then seven days
    const Weather& w=u.weather;text(12,24,"WEATHER",2);if(!w.city.empty())text(468-int(std::min<size_t>(w.city.size(),20))*12,24,upperText(w.city),2,0,20);c.drawFastHLine(12,50,456,0);
    if(!w.valid){center(360,"NO WEATHER YET",3);center(420,u.online?"FETCHING THE FORECAST...":"CONNECT WI-FI FOR WEATHER",2);}
@@ -629,7 +691,7 @@ class Renderer {
    }
   }
   // The scoreboard uses the full height; other pages keep the control hints.
-  if(u.page!=Page::Games&&u.page!=Page::Detail&&u.page!=Page::Home&&u.page!=Page::Standings&&u.page!=Page::Bible&&u.page!=Page::Launcher&&u.page!=Page::Weather&&u.page!=Page::Voice&&u.page!=Page::Devotional&&u.page!=Page::BibleBooks&&u.page!=Page::BibleHome&&u.page!=Page::Translation&&u.page!=Page::Schedule&&u.page!=Page::Character&&u.page!=Page::Wifi){c.drawFastHLine(12,746,456,0);center(757,"UP/DOWN MOVE   PRESS SELECT",2);center(777,"BOOT BACK   HOLD ROCKER: VOICE   PWR OR HOLD BOOT: SLEEP",1);}
+  if(u.page!=Page::Games&&u.page!=Page::Detail&&u.page!=Page::Home&&u.page!=Page::Standings&&u.page!=Page::Bible&&u.page!=Page::Launcher&&u.page!=Page::Weather&&u.page!=Page::Voice&&u.page!=Page::Devotional&&u.page!=Page::BibleBooks&&u.page!=Page::BibleHome&&u.page!=Page::Translation&&u.page!=Page::Schedule&&u.page!=Page::Character&&u.page!=Page::Pokemon&&u.page!=Page::Pokedex&&u.page!=Page::Wifi){c.drawFastHLine(12,746,456,0);center(757,"UP/DOWN MOVE   PRESS SELECT",2);center(777,"BOOT BACK   HOLD ROCKER: VOICE   PWR OR HOLD BOOT: SLEEP",1);}
  }
 };
 }
