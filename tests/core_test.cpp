@@ -37,7 +37,23 @@ int main(){
   Snapshot none;mergeFeed(feed,none,"20260928","20260915","20260929",14);assert(feed.games.size()==3&&covers(feed,"20260928"));assert(feedMissing(feed,"20260915","20260929")[1]=="20260926");
   assert(dayLabel(isoEpoch(feed.games[0].start),isoEpoch("2026-09-29T12:00Z"))=="TODAY");assert(dayLabel(isoEpoch(feed.games[2].start),isoEpoch("2026-09-29T12:00Z"))=="SUN 9/27");assert(compactStatus("10:23 - 3rd")=="10:23 3RD");assert(clockLabel(isoEpoch("2026-09-30T00:15Z"))=="8:15 PM");
   JsonDocument c;encodeCache(feed,c);Snapshot back;assert(decodeCache(c,back));assert(back.span==14&&back.covered.size()==feed.covered.size()&&back.games.size()==3);
-  mergeFeed(feed,none,"20261101","20261018","20261101",14);assert(feed.games.empty()&&feed.covered.size()==1);}
+  mergeFeed(feed,none,"20261101","20261018","20261101",14);assert(feed.games.empty()&&feed.covered.empty());} // today is never final
+ // A board that sees Sunday's games before or during play and is then off for days must ask for that Sunday again.
+ {auto game=[](const char* id,const char* start,const char* state){Game g;g.id=id;g.start=start;g.state=state;g.week=15;g.seasonType=2;g.away={"1","A","AAA","7"};g.home={"2","B","BBB","3"};return g;};
+  auto has=[](const std::vector<std::string>& v,const char* d){return std::find(v.begin(),v.end(),d)!=v.end();};
+  Snapshot feed;feed.league=1;Snapshot sun;sun.updated=1797800000;sun.games={game("a","2026-12-20T18:00Z","pre"),game("b","2026-12-20T21:25Z","pre")};
+  mergeFeed(feed,sun,"20261220","20261122","20261220",28);assert(!covers(feed,"20261220")); // today is never final
+  assert(has(feedMissing(feed,"20261124","20261222"),"20261220")&&feedHasGaps(feed,"20261124","20261222"));
+  sun.games[0].state=sun.games[1].state="post";mergeFeed(feed,sun,"20261220","20261124","20261222",28);
+  assert(covers(feed,"20261220")&&currentWeek(feed)==16&&!has(feedMissing(feed,"20261124","20261222"),"20261220"));
+  // Yesterday's late game: asked again each cycle, but not a gap that calls for back-to-back fetches.
+  Snapshot late;late.league=1;Snapshot sat;sat.updated=1797800000;sat.games={game("c","2026-12-20T01:20Z","in")};for(int d=1;d<=3;d++)late.covered.push_back(shiftDate("20261219",-d));
+  mergeFeed(late,sat,"20261219","20261216","20261220",4);assert(!covers(late,"20261219")&&!feedHasGaps(late,"20261216","20261220")&&feedMissing(late,"20261216","20261220")[1]=="20261219");
+  // A game that never finishes stops being asked for two days on.
+  mergeFeed(late,sat,"20261219","20261217","20261221",4);assert(covers(late,"20261219"));
+  // Caches from older firmware listed half-played days as covered: the games stay, every day is asked for once more.
+  JsonDocument c;encodeCache(feed,c);Snapshot back;assert(decodeCache(c,back)&&back.covered.size()==feed.covered.size());
+  c.remove("final");assert(decodeCache(c,back)&&back.covered.empty()&&back.games.size()==2);}
  // Week numbers and season type survive decoding and the cache; only football leagues label weeks.
  {std::ifstream f("tests/fixtures/nfl-week.json");JsonDocument parsed;assert(!deserializeJson(parsed,f,DeserializationOption::Filter(filter),DeserializationOption::NestingLimit(30)));
   Snapshot s;assert(decodeScores(parsed,1,"20260925",1790460000,s,"20260901"));assert(!s.games.empty()&&s.games[0].week==3&&s.games[0].seasonType==2);
@@ -143,15 +159,17 @@ int main(){
   JsonDocument n;deserializeJson(n,"{\"choices\":[{\"message\":{\"content\":\"not json\"}}]}");assert(!parseVoiceReply(n,feeds).ok);
   auto lines=wrapLines("The Rams lost to the Broncos thirty to twenty six on Sunday night",20,3);assert(lines.size()==3&&lines[0]=="The Rams lost to the"&&lines[2].size()<=20);
   assert(wrapLines("short",36,4).size()==1);assert(leagueIndex("cfb")==3&&leagueIndex("")==-1);
-  // Spoken replies: base64 and the streamed audio extraction against a real SSE sample.
-  uint8_t out[16];assert(base64Decode("aGVsbG8=",8,out,sizeof(out))==5&&!memcmp(out,"hello",5));
-  std::ifstream sf("tests/fixtures/tts-stream.txt");std::string sse((std::istreambuf_iterator<char>(sf)),std::istreambuf_iterator<char>());assert(!sse.empty());
-  size_t chunks=0,bytes=0;std::vector<uint8_t> pcm(200000);
-  std::string said=sseAudio(sse.data(),sse.size(),[&](const char* b64,size_t n){chunks++;bytes+=base64Decode(b64,n,pcm.data()+bytes,pcm.size()-bytes);});
-  assert(chunks>=1&&bytes>1000&&bytes%2==0);
+  // Models retire: every request names more than one, and the backup leaves the first out.
+  {JsonDocument m;assert(!deserializeJson(m,lookupRequestBody("who \"won\"?","Sep 30")));assert(m["models"].size()==3&&m["models"][0]==m["model"]);
+   JsonDocument b;assert(!deserializeJson(b,lookupRequestBody("who won?","Sep 30",true)));assert(b["models"].size()==2&&b["model"]==m["models"][1]);
+   assert(voiceTryBackup(400)&&voiceTryBackup(404)&&voiceTryBackup(503)&&!voiceTryBackup(200)&&!voiceTryBackup(401)&&!voiceTryBackup(402)&&!voiceTryBackup(-1));}
+  // Spoken replies: both speech models know every voice, and samples split across network reads come out whole.
+  for(int k=0;k<TTS_MODEL_COUNT;k++)for(const char* v:TTS_VOICES){JsonDocument t;assert(!deserializeJson(t,ttsRequestBody("Go \"Bears\"",v,k)));assert(t["input"]=="Go \"Bears\""&&t["response_format"]=="pcm"&&strlen(t["voice"].as<const char*>())>2);}
+  {PcmAligner al;std::vector<uint8_t> got;uint8_t next=0,buf[10];for(int n:{3,1,1,4,2,5,8}){for(int i=0;i<n;i++)buf[1+i]=next++;al.push(buf+1,n,[&](const uint8_t* p,size_t len){assert(len%2==0);got.insert(got.end(),p,p+len);});}
+   assert(got.size()==24);for(size_t i=0;i<got.size();i++)assert(got[i]==i);}
   std::vector<int16_t> clip(16000*3,0);for(size_t i=16000;i<32000;i++)clip[i]=(int16_t)((i%40<20)?3000:-3000);
   auto cut=trimSilence(clip.data(),clip.size(),16000);assert(cut.first>=16000-8*320&&cut.first<=16000&&cut.first+cut.second>=32000&&cut.first+cut.second<=32000+12*320);
-  std::vector<int16_t> quiet(16000,5);auto keep=trimSilence(quiet.data(),quiet.size(),16000);assert(keep.first==0&&keep.second==quiet.size());assert(ttsRequestBody("Go \"Bears\"").find("Read this out loud: Go \\\"Bears\\\"")!=std::string::npos);(void)said;}
+  std::vector<int16_t> quiet(16000,5);auto keep=trimSilence(quiet.data(),quiet.size(),16000);assert(keep.first==0&&keep.second==quiet.size());}
   // Upcoming games: sections, NEXT rows, the merge ahead, the current week, Top-25 filtering, cache rank.
   {Snapshot s;s.league=1;s.date="20260930";s.updated=1790800000;s.span=14;
    Game a;a.id="live";a.state="in";a.start="2026-09-30T23:00Z";a.week=4;a.seasonType=2;Game b;b.id="next2";b.state="pre";b.start="2026-10-04T17:00Z";b.week=4;b.seasonType=2;

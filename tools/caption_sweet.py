@@ -27,7 +27,7 @@ def ask(title):
  raw=thumb(title)
  if not raw:return {'caption':'','people':[],'error':'no thumbnail'}
  img=base64.b64encode(raw).decode()
- body={'model':'google/gemini-2.5-flash','response_format':{'type':'json_object'},'max_tokens':400,'temperature':0.2,
+ body={'model':'google/gemini-3.8-flash','reasoning':{'effort':'minimal'},'response_format':{'type':'json_object'},'max_tokens':400,'temperature':0.2,
   'messages':[{'role':'user','content':[{'type':'text','text':PROMPT.format(ref=ref)},{'type':'image_url','image_url':{'url':'data:image/jpeg;base64,'+img}}]}]}
  for a in range(4):
   try:

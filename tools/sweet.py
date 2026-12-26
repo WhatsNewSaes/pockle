@@ -52,7 +52,7 @@ _KEY=None
 def model(messages,max_tokens=600,temperature=0.2):
  global _KEY
  if _KEY is None:_KEY=re.search(r'OPENROUTER_API_KEY=(\S+)',pathlib.Path(os.path.expanduser('~/.hermes/.env')).read_text()).group(1)
- body={'model':'google/gemini-2.5-flash','response_format':{'type':'json_object'},'max_tokens':max_tokens,'temperature':temperature,'messages':messages}
+ body={'model':'google/gemini-3.8-flash','reasoning':{'effort':'minimal'},'response_format':{'type':'json_object'},'max_tokens':max_tokens,'temperature':temperature,'messages':messages}
  for a in range(4):
   try:
    r=json.load(urllib.request.urlopen(urllib.request.Request('https://openrouter.ai/api/v1/chat/completions',data=json.dumps(body).encode(),headers={'Authorization':'Bearer '+_KEY,'Content-Type':'application/json'}),timeout=120))

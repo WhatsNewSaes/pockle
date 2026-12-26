@@ -62,7 +62,7 @@ RTC_DATA_ATTR static int rtcTab=0;RTC_DATA_ATTR static int rtcSleeps=0;RTC_DATA_
 static int connFails=0; // fetches in a row that never connected (http<=0): two of them with little contiguous RAM left means TLS is starved
 static bool refreshWake=false;static int refreshPending=0,refreshMaskBits=0;static uint32_t refreshStarted=0;
 // While awake, a league is polled every minute only if it has a game on; idle leagues wait 15 minutes.
-static bool leagueLive[LEAGUES]={};static uint32_t leagueFetched[LEAGUES]={};static const uint32_t IDLE_POLL_MS=15*60*1000UL;
+static bool leagueLive[LEAGUES]={};static uint32_t leagueFetched[LEAGUES]={};static bool leagueMore[LEAGUES]={};static int fetchFails=0;static const uint32_t IDLE_POLL_MS=15*60*1000UL;
 static volatile uint8_t upcomingForce=0; // leagues whose schedule the next fetch must refresh (a manual refresh asks for all of them)
 static constexpr uint8_t ALL_LEAGUES=(1<<LEAGUES)-1;
 static int pmuRead(uint8_t reg);
@@ -340,21 +340,26 @@ static VoiceReply askVoice(const VoiceJob& job){
  loadFeeds(feeds,fp,today,time(nullptr));
  std::vector<Favorite> favs;{std::string all=job.favorites;size_t p=0;while(p<all.size()){size_t q=all.find('\n',p);std::string item=all.substr(p,q==std::string::npos?std::string::npos:q-p);size_t bar=item.find('|');if(bar!=std::string::npos)favs.push_back({atoi(item.substr(0,bar).c_str()),"",item.substr(bar+1)});if(q==std::string::npos)break;p=q+1;}}
  const std::string ctx=voiceContext(fp,favs,time(nullptr),job.weather);
- const std::string head="{\"model\":\""+std::string(VOICE_MODEL)+"\",\"response_format\":{\"type\":\"json_object\"},\"max_tokens\":300,\"temperature\":0.2,\"messages\":[{\"role\":\"system\",\"content\":\""+jsonEscape(voiceSystemPrompt())+"\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\""+jsonEscape(ctx+"\nThe spoken request is attached as audio.")+"\"},{\"type\":\"input_audio\",\"input_audio\":{\"format\":\"wav\",\"data\":\"";
- const std::string tail="\"}}]}]}";
+ const std::string head="{\"response_format\":{\"type\":\"json_object\"},\"max_tokens\":1000,\"temperature\":0.2,\"messages\":[{\"role\":\"system\",\"content\":\""+jsonEscape(voiceSystemPrompt())+"\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\""+jsonEscape(ctx+"\nThe spoken request is attached as audio.")+"\"},{\"type\":\"input_audio\",\"input_audio\":{\"format\":\"wav\",\"data\":\"";
+ const std::string tail="\"}}]}],"+voiceModelFields()+"}",tailBackup="\"}}]}],"+voiceModelFields(true)+"}"; // the models come last, so a second try only rewrites the end
  const size_t wavLen=44+job.len,b64Max=4*((wavLen+2)/3)+4;
  uint8_t* wav=(uint8_t*)heap_caps_malloc(wavLen,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
- uint8_t* body=(uint8_t*)heap_caps_malloc(head.size()+b64Max+tail.size(),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+ uint8_t* body=(uint8_t*)heap_caps_malloc(head.size()+b64Max+std::max(tail.size(),tailBackup.size()),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
  if(!wav||!body){heap_caps_free(wav);heap_caps_free(body);r.error="OUT OF MEMORY";return r;}
  audio::wavHeader(wav,job.len);memcpy(wav+44,job.pcm,job.len);
  size_t olen=0;memcpy(body,head.data(),head.size());
  mbedtls_base64_encode(body+head.size(),b64Max,&olen,wav,wavLen);
- memcpy(body+head.size()+olen,tail.data(),tail.size());const size_t bodyLen=head.size()+olen+tail.size();
+ memcpy(body+head.size()+olen,tail.data(),tail.size());size_t bodyLen=head.size()+olen+tail.size();
  heap_caps_free(wav);
  int code=0;ScoreBody resp;uint32_t tConnect=0,tPost=0,tBody=0;
- // A cold TLS handshake or DNS miss can fail once; try twice before giving up.
- for(int attempt=0;attempt<2&&code<=0;attempt++){
-  if(attempt){delay(1500);voiceDisconnect();}
+ // A cold TLS handshake or DNS miss can fail once: try again. A refusal goes once to the backup models.
+ bool backup=false;
+ for(int attempt=0;attempt<3;attempt++){
+  if(attempt){
+   if(code<=0){if(attempt>1&&!backup)break;delay(1500);}
+   else if(voiceTryBackup(code)&&!backup){backup=true;memcpy(body+head.size()+olen,tailBackup.data(),tailBackup.size());bodyLen=head.size()+olen+tailBackup.size();Serial.printf("VOICE http=%d, asking the backup model\n",code);}
+   else break;
+   voiceDisconnect();resp.length=0;resp.failed=false;}
   uint32_t t0=millis();voiceConnect();tConnect=millis()-t0;
   HTTPClient& http=*voiceHttp;
   if(http.begin(*voiceClient,"https://openrouter.ai/api/v1/chat/completions")){
@@ -375,9 +380,9 @@ static VoiceReply askVoice(const VoiceJob& job){
  Serial.printf("VOICE http=%d sent=%u got=%u ok=%d heard=\"%s\" answer=\"%s\" nav=%d/%s err=%s heap=%u\n",code,(unsigned)bodyLen,(unsigned)resp.length,r.ok,r.heard.c_str(),r.answer.c_str(),r.league,r.teamAbbr.c_str(),r.error.c_str(),ESP.getFreeHeap());
  return r;
 }
-// Reads the answer aloud: the speech streams from OpenRouter as SSE lines
-// (de-chunked here since HTTP/1.1 keeps the connection reusable) and each
-// audio chunk is decoded and played as it arrives.
+// Reads the answer aloud: the speech streams from OpenRouter as raw PCM
+// (de-chunked here since HTTP/1.1 keeps the connection reusable) and is
+// played as it arrives.
 struct ChunkedReader {
  NetworkClient& c;bool chunked;long remaining;bool done=false;uint32_t last=millis();
  int read(uint8_t* out,size_t cap){
@@ -397,38 +402,33 @@ static std::atomic<bool> speakAbort(false);
 // Stops a reading in progress: the stream loop bails out and the speaker drops what is queued.
 static void stopSpeaking(){if(speakState){speakAbort=true;audio::playAbort();Serial.println("SPEAK stopped");}}
 // Streams the spoken form of a text from the voice service; every decoded PCM chunk goes to the sink.
+// When the first speech model refuses or sends nothing, the second one reads it.
 static int speakStream(const std::string& answer,const char* key,const char* voice,const std::function<void(const uint8_t*,size_t)>& sink){
- const std::string body=ttsRequestBody(answer,voice);int code=0;uint32_t tStart=millis(),tConnect=0,tPost=0,tFirst=0;size_t sse=0,pcmTotal=0;std::string transcript;
- uint32_t t0=millis();voiceConnect();tConnect=millis()-t0;
- HTTPClient& http=*voiceHttp;
- if(http.begin(*voiceClient,"https://openrouter.ai/api/v1/chat/completions")){
-  voiceHeaders(http,key);
-  uint32_t t1=millis();code=http.POST((uint8_t*)body.data(),body.size());tPost=millis()-t1;
-  if(code==200){
-   NetworkClient* stream=http.getStreamPtr();const int size=http.getSize();
-   ChunkedReader reader{*stream,size<0,size<0?0:(long)size};
-   const size_t lineCap=96*1024,pcmCap=64*1024;
-   char* line=(char*)heap_caps_malloc(lineCap,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);uint8_t* pcm=(uint8_t*)heap_caps_malloc(pcmCap,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-   static uint8_t buf[2048];size_t lineLen=0;bool finished=false;
-   if(line&&pcm)while(!finished){
-    if(speakAbort){finished=true;break;}
-    int n=reader.read(buf,sizeof(buf));if(n==0)break;if(n<0)continue;sse+=n;
-    for(int i=0;i<n;i++){char ch=(char)buf[i];
-     if(ch!='\n'){if(lineLen<lineCap-1)line[lineLen++]=ch;continue;}
-     line[lineLen]=0;
-     if(lineLen>6&&!strncmp(line,"data: ",6)){
-      if(!strcmp(line+6,"[DONE]")){finished=true;}
-      else{size_t got=0;transcript+=sseAudio(line,lineLen,[&](const char* b64,size_t len){got=base64Decode(b64,len,pcm,pcmCap);});
-       if(got){if(!tFirst)tFirst=millis()-tStart;sink(pcm,got&~size_t(1));pcmTotal+=got;}}
-     }
-     lineLen=0;
+ int code=0;
+ for(int model=0;model<TTS_MODEL_COUNT;model++){
+  const std::string body=ttsRequestBody(answer,voice,model);uint32_t tStart=millis(),tConnect=0,tPost=0,tFirst=0;size_t pcmTotal=0;const size_t most=ttsMaxBytes(answer);
+  uint32_t t0=millis();voiceConnect();tConnect=millis()-t0;code=0;
+  HTTPClient& http=*voiceHttp;
+  if(http.begin(*voiceClient,"https://openrouter.ai/api/v1/audio/speech")){
+   voiceHeaders(http,key);
+   uint32_t t1=millis();code=http.POST((uint8_t*)body.data(),body.size());tPost=millis()-t1;
+   if(code==200){
+    NetworkClient* stream=http.getStreamPtr();const int size=http.getSize();
+    ChunkedReader reader{*stream,size<0,size<0?0:(long)size};
+    static uint8_t buf[2049];PcmAligner align; // one byte of room in front for a carried half sample
+    while(!speakAbort&&pcmTotal<most){
+     int n=reader.read(buf+1,sizeof(buf)-1);if(n==0)break;if(n<0)continue;
+     if(!tFirst)tFirst=millis()-tStart;
+     align.push(buf+1,n,[&](const uint8_t* pcm,size_t len){sink(pcm,len);pcmTotal+=len;});
     }
+    if(!reader.done){http.end();voiceDisconnect();} // cut short: the rest of the audio must not be read as the next reply
    }
-   heap_caps_free(line);heap_caps_free(pcm);
+   http.end();
   }
-  http.end();
+  Serial.printf("SPEAK model=%s http=%d connect=%lums post=%lums firstAudio=%lums pcm=%u (%.1fs) total=%lums\n",TTS_MODELS[model],code,(unsigned long)tConnect,(unsigned long)tPost,(unsigned long)tFirst,(unsigned)pcmTotal,pcmTotal/(2.0*TTS_RATE),(unsigned long)(millis()-tStart));
+  if(pcmTotal||speakAbort||code==401||code==402)break;
+  voiceDisconnect();
  }
- Serial.printf("SPEAK http=%d connect=%lums post=%lums firstAudio=%lums sse=%u pcm=%u (%.1fs) total=%lums said=\"%s\"\n",code,(unsigned long)tConnect,(unsigned long)tPost,(unsigned long)tFirst,(unsigned)sse,(unsigned)pcmTotal,pcmTotal/(2.0*TTS_RATE),(unsigned long)(millis()-tStart),transcript.c_str());
  return code;
 }
 // Speaks a short text as it streams in (answers, the devotional).
@@ -471,9 +471,13 @@ static void readPassage(int book,int chapter,int from,int to,const char* key,con
 }
 // Web-backed follow-up for a fact the model could not answer from memory.
 static std::string lookupFact(const std::string& question,const char* key){
- const std::string body=lookupRequestBody(question,stamp(time(nullptr)));int code=0;ScoreBody resp;uint32_t t=millis();
- voiceConnect();HTTPClient& http=*voiceHttp;
+ int code=0;ScoreBody resp;uint32_t t=millis();HTTPClient& http=*voiceHttp;
+ for(int attempt=0;attempt<2&&(!attempt||voiceTryBackup(code));attempt++){
+ const std::string body=lookupRequestBody(question,stamp(time(nullptr)),attempt>0);
+ if(attempt){voiceDisconnect();resp.length=0;resp.failed=false;}
+ voiceConnect();
  if(http.begin(*voiceClient,"https://openrouter.ai/api/v1/chat/completions")){voiceHeaders(http,key);code=http.POST((uint8_t*)body.data(),body.size());if(code>0)http.writeToStream(&resp);http.end();}
+ }
  std::string answer;
  if(code==200&&resp.length&&!resp.failed){JsonDocument doc;if(!deserializeJson(doc,(const char*)resp.data,resp.length))answer=parseLookupReply(doc);}
  Serial.printf("LOOKUP http=%d %lums answer=\"%s\"\n",code,(unsigned long)(millis()-t),answer.c_str());
@@ -598,7 +602,11 @@ static bool fetchDevotional(const FetchRequest& req,Devotional& out,int& code){
  HTTPClient http;http.setTimeout(45000);http.setConnectTimeout(10000);
  if(!http.begin(client,"https://openrouter.ai/api/v1/chat/completions"))return false;
  http.addHeader("Content-Type","application/json");http.addHeader("Authorization",String("Bearer ")+req.key);
- const std::string body=devotionalRequestBody(ref,verses[ref.verse-1],context);code=http.POST((uint8_t*)body.data(),body.size());
+ std::string body=devotionalRequestBody(ref,verses[ref.verse-1],context);code=http.POST((uint8_t*)body.data(),body.size());
+ if(voiceTryBackup(code)){Serial.printf("DEVOTIONAL http=%d, asking the backup model\n",code);http.end();client.stop();
+  if(!http.begin(client,"https://openrouter.ai/api/v1/chat/completions"))return false;
+  http.addHeader("Content-Type","application/json");http.addHeader("Authorization",String("Bearer ")+req.key);
+  body=devotionalRequestBody(ref,verses[ref.verse-1],context,true);code=http.POST((uint8_t*)body.data(),body.size());}
  if(code!=200){http.end();Serial.printf("DEVOTIONAL http=%d\n",code);return false;}
  const String reply=http.getString();http.end();JsonDocument d;const bool parsed=!deserializeJson(d,reply);
  const bool ok=parsed&&parseDevotional(d,ref,verses[ref.verse-1],now.tm_yday,out);
@@ -630,16 +638,21 @@ static void networkTask(void*){
    // going), backfill a few uncovered days, and merge into the saved feed.
    const int span=feedDays[req.league];const std::string end=req.date,start=shiftDate(end,-span);
    Snapshot feed;loadCache(req.league,end,true,"",feed);feed.league=req.league;
-   bool any=false;
+   bool any=false,skipped=false;
    for(const auto& day:feedMissing(feed,start,end)){
-    Snapshot part;if(!fetchDay(req.league,day,end,start,part,result->code))break;
+    Snapshot part;if(!fetchDay(req.league,day,end,start,part,result->code)){
+     skipped=true;if(result->code!=200||day==end)break; // no connection, or no scores for today: try again later
+     continue;} // one day that does not read must not hide the days before it
     mergeFeed(feed,part,day,start,end,span);any=true;
    }
    // The schedule ahead rides along every six hours (schedules change, but not by the minute).
    const bool force=(upcomingForce>>req.league)&1;
-   if((force||time(nullptr)-feed.upcomingAt>6*3600)&&fetchUpcoming(req.league,end,feed,result->code))any=true;
-   if(force)upcomingForce&=~(1<<req.league);
-   if(any){result->ok=true;result->more=feedHasGaps(feed,start,end);result->snapshot=std::move(feed);}
+   // After a wake the scores go to the screen first: the schedule (half a megabyte for the NFL) waits for the next round.
+   static uint8_t scoresShown=0;const bool due=force||time(nullptr)-feed.upcomingAt>6*3600,wait=due&&any&&!((scoresShown>>req.league)&1);
+   if(any)scoresShown|=1<<req.league;
+   if(due&&!wait){if(fetchUpcoming(req.league,end,feed,result->code))any=true;}
+   if(force&&!wait)upcomingForce&=~(1<<req.league);
+   if(any){result->ok=true;result->more=wait||(!skipped&&feedHasGaps(feed,start,end));result->snapshot=std::move(feed);}
   }
   // Flash writes stay off the UI task so a save never delays a key press.
   if(result->ok&&!result->isDetail&&!result->isStandings)result->stored=saveCache(result->snapshot);
@@ -653,7 +666,13 @@ static void inputTask(void*){
 // Which pages fetch only their own league (the rest rotate through the leagues in the background).
 static bool viewPage(){return ui.page==Page::Games||ui.page==Page::Detail||((ui.page==Page::Home||ui.page==Page::Launcher||ui.page==Page::Schedule)&&ui.tab>0);}
 // A league wants a background fetch: never fetched since the wake, live and a minute old, or idle and fifteen minutes old (on a refresh wake, the planned ones).
-static bool leagueWanted(int x,uint32_t now){if(!inSeason(x,time(nullptr)))return false;if(refreshWake)return ((refreshMaskBits>>x)&1)!=0;return leagueFetched[x]==0||(leagueLive[x]&&now-leagueFetched[x]>60000)||now-leagueFetched[x]>IDLE_POLL_MS;}
+static bool leagueWanted(int x,uint32_t now){if(!inSeason(x,time(nullptr)))return false;if(refreshWake)return ((refreshMaskBits>>x)&1)&&!leagueFetched[x];return leagueFetched[x]==0||(leagueLive[x]&&now-leagueFetched[x]>60000)||now-leagueFetched[x]>IDLE_POLL_MS;}
+// The background's next league, or -1: live ones first, then any that is stale, then those with past days still to fill in.
+static int nextLeague(uint32_t now){
+ for(int pass=0;pass<3;pass++)for(int t=0;t<LEAGUES;t++){const int x=(backgroundLeague+t)%LEAGUES;
+  if(pass==2?leagueMore[x]&&inSeason(x,time(nullptr)):leagueWanted(x,now)&&(pass==1||leagueLive[x]))return x;}
+ return -1;
+}
 static bool sameView(int league,const std::string& date,bool feed,const std::string& team){
  return league==ui.league&&team==ui.filter&&(!team.empty()||(date==ui.date&&feed==ui.feed));
 }
@@ -1308,8 +1327,8 @@ static void handleResults(){
   if(r->feed&&ui.page==Page::Home&&(ui.tab==0||r->league==ui.league)){const int keep=ui.selected;buildRecent();ui.selected=std::min(keep,ui.tab>0?HOME_NEXT+(int)visibleGames(ui).size():HOME_ALL_ROW-1+(int)ui.recent.size());dirty=true;}
   if(r->feed&&ui.page==Page::Launcher){buildLauncher();dirty=true;}
   if(r->feed&&ui.page==Page::Schedule&&r->league==ui.league){loadLeagueTab();dirty=true;}
-  if(r->feed&&r->team.empty()){leagueLive[r->league]=leagueActive(r->snapshot,time(nullptr));leagueFetched[r->league]=millis();}
-  if(r->feed&&refreshWake){refreshPending--;nextFetch=0;}}
+  if(r->feed&&r->team.empty()){leagueLive[r->league]=leagueActive(r->snapshot,time(nullptr));leagueFetched[r->league]=millis();leagueMore[r->league]=r->more;}
+  if(r->feed&&refreshWake&&!r->more)refreshPending--;}
  if(sameView(r->league,r->date,r->feed,r->team)){
   ui.fetching=false;ui.failed=!r->ok;
   if(r->ok){
@@ -1320,9 +1339,10 @@ static void handleResults(){
   }dirty=true;
  }
  // A feed with days still to backfill continues almost immediately.
- bool other=(ui.page==Page::Games||ui.page==Page::Detail)&&!sameView(r->league,r->date,r->feed,r->team);
- bool pending=false;if(!viewPage()){const uint32_t now=millis();for(int x=0;x<LEAGUES;x++)if(leagueWanted(x,now))pending=true;} // another league is stale or still unfetched since the wake
- nextFetch=other?0:millis()+(r->ok?(r->more||pending?1500:60000):120000);delete r;
+ const bool other=!sameView(r->league,r->date,r->feed,r->team)&&(ui.page==Page::Games||ui.page==Page::Detail||(viewPage()&&!refreshWake&&leagueWanted(ui.league,millis()))); // the page moved on meanwhile: its league next
+ const bool pending=(!viewPage()||refreshWake)&&nextLeague(millis())>=0; // another league is stale or still unfetched since the wake
+ fetchFails=r->ok?0:fetchFails+1; // a first miss is usually Wi-Fi still settling after a wake: soon again, then every two minutes
+ nextFetch=other?0:millis()+(r->ok?(r->more||pending?1500:60000):fetchFails<=3?5000:120000);delete r;
 }
 static void serialControl(){
  // Local USB diagnostic commands. No credentials or private state are logged.
@@ -1410,7 +1430,7 @@ void setupApp(){
   const auto cause=esp_sleep_get_wakeup_cause();refreshWake=cause==ESP_SLEEP_WAKEUP_TIMER;refreshStarted=millis();
   if(cause==ESP_SLEEP_WAKEUP_TIMER||cause==ESP_SLEEP_WAKEUP_EXT1||rtcSelfHeal){ui.tab=rtcTab;if(ui.tab<0||ui.tab>=HOME_TABS)ui.tab=0;}
   if(rtcSelfHeal){Serial.printf("SELF-HEAL restarted, back on tab %d\n",ui.tab);rtcSelfHeal=0;}
-  refreshMaskBits=15;refreshPending=4; // the morning wake (or a button) refreshes every league
+  refreshMaskBits=ALL_LEAGUES;refreshPending=0;for(int l=0;l<LEAGUES;l++)if(inSeason(l,time(nullptr)))refreshPending++; // the morning wake (or a button) refreshes every league
   if(ui.clockValid){Snapshot f;const std::string today=localDate(time(nullptr));for(int l=0;l<LEAGUES;l++)leagueLive[l]=loadCache(l,today,true,"",f)&&leagueActive(f,time(nullptr));} // live leagues (from the caches) are fetched first after a wake
   if(refreshWake&&(!ui.weather.valid||time(nullptr)-ui.weather.fetched>3000))refreshPending++; // only leagues with a game on (or a stale cache), plus the weather when stale
   {tm lt{};time_t t=time(nullptr);localtime_r(&t,&lt);autoUpdateCheck=refreshWake&&ui.clockValid&&lt.tm_hour==6;if(autoUpdateCheck)refreshPending++;}
@@ -1493,11 +1513,12 @@ void loopApp(){
   if(largest<48*1024){Serial.printf("SELF-HEAL restart: %d fetches could not connect, heap=%u largest=%u\n",connFails,ESP.getFreeHeap(),(unsigned)largest);Serial.flush();rtcTab=ui.tab;rtcSelfHeal=1;delay(200);ESP.restart();}
   connFails=0; // RAM is fine: the failures were the network's, keep retrying normally
  }
+ // Moving to a league not fetched since the wake (or gone stale) fetches it at once, not when the last page's minute is up.
+ {static int lastTab=-1;if(ui.tab!=lastTab){lastTab=ui.tab;if(ui.tab>0&&viewPage()&&leagueWanted(ui.league,now))nextFetch=now;}}
  if(ui.online&&ui.clockValid&&!requestBusy&&(int32_t)(now-nextFetch)>=0){
-  if(viewPage())requestScores(ui.league,ui.date,ui.feed,ui.filter);
+  if(viewPage()&&!refreshWake)requestScores(ui.league,ui.date,ui.feed,ui.filter);
   else { // background rotation: on a refresh wake only the planned leagues; awake, back to back until every league is fresh, then live leagues each minute and idle ones every 15
-   int l=-1;
-   for(int pass=0;pass<2&&l<0;pass++)for(int t=0;t<LEAGUES&&l<0;t++){const int x=(backgroundLeague+t)%LEAGUES;if(leagueWanted(x,now)&&(pass==1||leagueLive[x]))l=x;} // live leagues first
+   const int l=nextLeague(now);
    if(l>=0){requestScores(l,localDate(ui.now),true);backgroundLeague=(l+1)%LEAGUES;}else nextFetch=now+60000;
   }
  }

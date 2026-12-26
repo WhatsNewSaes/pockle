@@ -100,7 +100,7 @@ def draft(month,day):
  src=(ROOT/'firmware/RetroSports/Devotional.h').read_text()
  body=src[src.index('devotionalSystemPrompt(){'):src.index('inline std::string devotionalRequestBody')]
  system=''.join(re.findall(r'"((?:[^"\\]|\\.)*)"',body)).replace('\\"','"')
- req=urllib.request.Request('https://openrouter.ai/api/v1/chat/completions',data=json.dumps({'model':'google/gemini-2.5-flash','response_format':{'type':'json_object'},'max_tokens':1500,'temperature':0.7,'messages':[{'role':'system','content':system},{'role':'user','content':f'Verse of the day: {ref} - {text}\nContext: {ctx}'}]}).encode(),headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'})
+ req=urllib.request.Request('https://openrouter.ai/api/v1/chat/completions',data=json.dumps({'model':'google/gemini-3.8-flash','reasoning':{'effort':'minimal'},'response_format':{'type':'json_object'},'max_tokens':1500,'temperature':0.7,'messages':[{'role':'system','content':system},{'role':'user','content':f'Verse of the day: {ref} - {text}\nContext: {ctx}'}]}).encode(),headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'})
  d=json.loads(json.load(urllib.request.urlopen(req,timeout=120))['choices'][0]['message']['content'])
  md=f"---\nref: {ref}\ntitle: {d['title']}\n---\n## Truth\n{d['truth']}\n\n"+''.join(f"- {p}\n" for p in d['points'])+f"\n## Do it today\n{d['apply']}\n\n## Pray\n{d['prayer']}\n"
  return md

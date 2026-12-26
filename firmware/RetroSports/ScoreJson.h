@@ -175,6 +175,7 @@ inline bool decodeStandingsCache(JsonVariantConst j,Standings& out){
 }
 inline void encodeCache(const Snapshot& s,JsonDocument& doc){
  doc["version"]=4;doc["league"]=s.league;doc["date"]=s.date;doc["updated"]=s.updated;doc["span"]=s.span;doc["team"]=s.team;doc["upcomingAt"]=s.upcomingAt;
+ doc["final"]=true; // `covered` lists only finished days
  auto c=doc["covered"].to<JsonArray>();for(const auto& d:s.covered)c.add(d);
  auto a=doc["games"].to<JsonArray>();for(const auto& g:s.games){auto j=a.add<JsonObject>();
  j["id"]=g.id;j["start"]=g.start;j["status"]=g.status;j["state"]=g.state;j["venue"]=g.venue;j["complete"]=g.complete;j["week"]=g.week;j["stype"]=g.seasonType;
@@ -186,7 +187,8 @@ inline bool decodeCache(JsonVariantConst j,Snapshot& out){
  Snapshot s;s.league=j["league"]|-1;s.date=js(j["date"]);s.updated=j["updated"]|int64_t(0);
  if(s.league<0||s.league>=LEAGUES||!validDate(s.date)||s.updated<1700000000||j["games"].size()>200)return false;
  s.span=j["span"]|0;if(s.span<0||s.span>60)return false;s.team=clean(js(j["team"]),12);s.upcomingAt=j["upcomingAt"]|int64_t(0);
- if(j["covered"].is<JsonArrayConst>())for(JsonVariantConst v:j["covered"].as<JsonArrayConst>()){std::string d=js(v);if(validDate(d)&&s.covered.size()<64)s.covered.push_back(d);}
+ // Caches from before v1.9.1 also listed days saved half played: keep their games, ask for every day once more.
+ if((j["final"]|false)&&j["covered"].is<JsonArrayConst>())for(JsonVariantConst v:j["covered"].as<JsonArrayConst>()){std::string d=js(v);if(validDate(d)&&s.covered.size()<64)s.covered.push_back(d);}
  for(JsonObjectConst v:j["games"].as<JsonArrayConst>()){
   Game g;g.id=js(v["id"]);g.start=js(v["start"]);g.status=js(v["status"]);g.state=js(v["state"]);g.venue=js(v["venue"]);g.complete=v["complete"]|false;g.week=v["week"]|0;g.seasonType=v["stype"]|0;
   Team* ts[]={&g.away,&g.home};const char* ks[]={"away","home"};for(int i=0;i<2;i++){auto t=v[ks[i]];*ts[i]={js(t["id"]),js(t["name"]),js(t["abbr"]),js(t["score"]),js(t["conf"])};ts[i]->rank=t["rank"]|0;}

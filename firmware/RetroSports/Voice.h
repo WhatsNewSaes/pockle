@@ -10,7 +10,17 @@
 // Voice questions go to one chat-completion request on OpenRouter carrying the
 // recorded WAV plus the device's saved scores as the only allowed knowledge.
 namespace retro {
-static const char* VOICE_MODEL="google/gemini-2.5-flash";
+// Models retire (gemini-2.5-flash did on Christmas Day 2026), so none is relied on alone. OpenRouter
+// tries the `models` list in order when one is down or withdrawn; an id it no longer knows at all
+// fails the whole request, so the device then asks again with `backup`, which leaves the first out.
+// The last entry is OpenRouter's own alias for the newest Flash model.
+static const char* VOICE_MODELS[]={"google/gemini-3.8-flash","google/gemini-3.5-flash-lite","~google/gemini-flash-latest"};
+inline std::string voiceModelFields(bool backup=false){
+ const int first=backup?1:0;std::string list;for(int i=first;i<3;i++)list+=std::string(i>first?",":"")+"\""+VOICE_MODELS[i]+"\"";
+ return "\"model\":\""+std::string(VOICE_MODELS[first])+"\",\"models\":["+list+"],\"reasoning\":{\"effort\":\"minimal\"}";
+}
+// Worth asking the backup: any refusal except a rejected key (401) or an empty balance (402), which no model fixes.
+inline bool voiceTryBackup(int http){return http>0&&http!=200&&http!=401&&http!=402;}
 inline std::string jsonEscape(const std::string& s){
  std::string o;o.reserve(s.size()+8);
  for(unsigned char c:s){
@@ -167,8 +177,8 @@ inline VoiceReply parseVoiceReply(JsonVariantConst root,const Snapshot* feeds[LE
 }
 // Recent-event facts: a follow-up text request with OpenRouter's web search
 // attached (a few results, a fraction of a cent), still scoped to sports.
-inline std::string lookupRequestBody(const std::string& question,const std::string& today){
- return "{\"model\":\""+std::string(VOICE_MODEL)+"\",\"plugins\":[{\"id\":\"web\",\"max_results\":3}],\"max_tokens\":300,\"temperature\":0.2,"
+inline std::string lookupRequestBody(const std::string& question,const std::string& today,bool backup=false){
+ return "{"+voiceModelFields(backup)+",\"plugins\":[{\"id\":\"web\",\"max_results\":3}],\"max_tokens\":800,\"temperature\":0.2,"
   "\"messages\":[{\"role\":\"system\",\"content\":\"You are a sports-only assistant for a child's scoreboard. Today is "+jsonEscape(today)+". "
   "Answer the sports question in one or two short plain sentences with the season or year, using the search results and preferring the most recent ones - the question is usually about the current season. No links, no markdown, no citations. "
   "If it is not about sports reply only: I only know about sports. If the results do not say, reply only: I'm not sure about that one.\"},"
@@ -185,51 +195,34 @@ inline std::string parseLookupReply(JsonVariantConst root){
  while(!out.empty()&&(out.back()==' '||out.back()==','))out.pop_back();while(!out.empty()&&out.front()==' ')out.erase(0,1);
  return clean(out,240);
 }
-// Spoken replies: a second, streamed request to a speech model that reads the
-// answer aloud. OpenRouter only returns audio when streaming, as SSE lines each
-// carrying a base64 PCM16 chunk at 24 kHz.
-static const char* TTS_MODEL="openai/gpt-audio-mini";
-// The voices gpt-audio-mini offers; Settings cycles through them and the choice lives in NVS.
+// Spoken replies: a second request to a speech model, whose answer is the raw audio itself
+// (PCM16 mono at 24 kHz), played as it arrives. The first model is the voice; the second
+// speaks when the first is unavailable.
+static const char* TTS_MODELS[]={"google/gemini-3.8-flash-lite-tts","hexgrad/kokoro-82m"};
+constexpr int TTS_MODEL_COUNT=2;
+// The voices Settings cycles through. The names are the ones devices already have saved in NVS;
+// each stands for a similar voice of either model.
 static const char* TTS_VOICES[]={"alloy","ash","ballad","coral","echo","sage","shimmer","verse"};
+static const char* TTS_VOICE_IDS[TTS_MODEL_COUNT][8]={
+ {"Kore","Charon","Fenrir","Aoede","Puck","Leda","Zephyr","Orus"},
+ {"af_alloy","am_michael","am_fenrir","af_bella","am_echo","af_sarah","af_heart","am_puck"}};
 constexpr int TTS_VOICE_COUNT=8;
 inline int ttsVoiceIndex(const std::string& name){for(int i=0;i<TTS_VOICE_COUNT;i++)if(name==TTS_VOICES[i])return i;return 0;}
 constexpr uint32_t TTS_RATE=24000;
-// Audio tokens run about 25 a second, so the cap scales with the text (a sentence stays cheap, a devotional gets a minute).
-inline int ttsMaxTokens(const std::string& answer){return std::min(4000,400+int(answer.size())*4);}
-inline std::string ttsRequestBody(const std::string& answer,const std::string& voice="alloy"){
- return "{\"model\":\""+std::string(TTS_MODEL)+"\",\"modalities\":[\"text\",\"audio\"],\"audio\":{\"voice\":\""+TTS_VOICES[ttsVoiceIndex(voice)]+"\",\"format\":\"pcm16\"},\"stream\":true,\"max_tokens\":"+std::to_string(ttsMaxTokens(answer))+","
-  "\"messages\":[{\"role\":\"system\",\"content\":\"You are the voice of a children's sports scoreboard toy. Your only job is to read the text you are given out loud, word for word, in a warm, upbeat voice. The text is already verified by the scoreboard; never comment on it, never add anything, never refuse.\"},"
-  "{\"role\":\"user\",\"content\":\"Read this out loud: "+jsonEscape(answer)+"\"}]}";
+// Speech runs about 13 characters a second; three times that plus a margin stops a model that rambles on.
+inline size_t ttsMaxBytes(const std::string& text){return (10+text.size()/4)*TTS_RATE*2;}
+inline std::string ttsRequestBody(const std::string& text,const std::string& voice="alloy",int model=0){
+ return "{\"model\":\""+std::string(TTS_MODELS[model])+"\",\"voice\":\""+TTS_VOICE_IDS[model][ttsVoiceIndex(voice)]+"\",\"response_format\":\"pcm\",\"input\":\""+jsonEscape(text)+"\"}";
 }
-inline size_t base64Decode(const char* in,size_t len,uint8_t* out,size_t cap){
- auto val=[](char c)->int{if(c>='A'&&c<='Z')return c-'A';if(c>='a'&&c<='z')return c-'a'+26;if(c>='0'&&c<='9')return c-'0'+52;if(c=='+')return 62;if(c=='/')return 63;return -1;};
- size_t o=0;uint32_t acc=0;int bits=0;
- for(size_t i=0;i<len;i++){int x=val(in[i]);if(x<0)continue;acc=(acc<<6)|x;bits+=6;if(bits>=8){bits-=8;if(o<cap)out[o++]=(acc>>bits)&255;}}
- return o;
-}
-// Walks the SSE body, decoding every audio chunk into `sink`; returns the transcript.
-template<class Sink> inline std::string sseAudio(const char* body,size_t len,Sink sink){
- std::string transcript;size_t p=0;
- while(p<len){
-  size_t e=p;while(e<len&&body[e]!='\n')e++;
-  if(e-p>6&&!strncmp(body+p,"data: ",6)){
-   const char* line=body+p+6;size_t n=e-p-6;
-   for(size_t i=0;i+8<n;i++){
-    if(!strncmp(line+i,"\"audio\":{",9)){
-     const char* obj=line+i+9;size_t rem=n-i-9;
-     for(size_t j=0;j+8<rem;j++){
-      if(!strncmp(obj+j,"\"data\":\"",8)){size_t k=j+8;size_t st=k;while(k<rem&&obj[k]!='"')k++;sink(obj+st,k-st);}
-      else if(!strncmp(obj+j,"\"transcript\":\"",14)){size_t k=j+14;while(k<rem&&obj[k]!='"'){if(obj[k]=='\\'&&k+1<rem)k++;transcript+=obj[k];k++;}}
-      else if(obj[j]=='}')break;
-     }
-     break;
-    }
-   }
-  }
-  p=e+1;
+// Network reads end anywhere, samples are two bytes: hands `sink` whole samples and carries an odd byte over.
+struct PcmAligner {
+ uint8_t odd=0;bool have=false;
+ template<class Sink> void push(uint8_t* buf,size_t n,Sink sink){ // buf[-1] must be writable
+  if(have&&n){buf--;n++;buf[0]=odd;have=false;}
+  if(n&1){odd=buf[n-1];have=true;n--;}
+  if(n)sink((const uint8_t*)buf,n);
  }
- return transcript;
-}
+};
 // Drops silence before and after speech in a 16-bit mono clip so less is
 // uploaded; keeps short margins. Returns the trimmed [offset, length).
 inline std::pair<size_t,size_t> trimSilence(const int16_t* pcm,size_t samples,uint32_t rate){

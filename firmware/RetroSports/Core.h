@@ -147,8 +147,11 @@ inline std::vector<std::string> feedMissing(const Snapshot& s,const std::string&
  for(std::string d=shiftDate(end,-2);d>=start&&out.size()<limit;d=shiftDate(d,-1))if(!covers(s,d))out.push_back(d);
  return out;
 }
+// Yesterday with a late game still going is waiting, not missing: it is asked again every cycle anyway.
+inline bool dayOpen(const Snapshot& s,const std::string& d){for(const auto& g:s.games)if(g.state!="post"&&gameDate(g)==d)return true;return false;}
 inline bool feedHasGaps(const Snapshot& s,const std::string& start,const std::string& end){
- for(std::string d=start;d<end;d=shiftDate(d,1))if(!covers(s,d))return true;return false;
+ const std::string y=shiftDate(end,-1);
+ for(std::string d=start;d<end;d=shiftDate(d,1))if(!covers(s,d)&&!(d==y&&dayOpen(s,d)))return true;return false;
 }
 // A team page lists results newest first and keeps only the next scheduled game.
 inline void trimUpcoming(Snapshot& s){
@@ -193,6 +196,9 @@ inline std::vector<Ordered> sectionedOrder(const Snapshot& s,const std::vector<i
 inline const char* sectionName(Section s){return s==Section::Live?"LIVE":s==Section::Next?"UP NEXT":"RESULTS";}
 // Fold one day's response into the feed: replace that day, drop games that
 // moved, keep the window, newest first, and record what has been covered.
+// Covered means final: today never is, nor yesterday while a game is on, so a board
+// that is off for days asks again for the day it last saw half played. Two days on,
+// whatever the feed says stands (a game abandoned mid-way must not be asked for forever).
 // Games dated after `end` are the schedule ahead, which mergeUpcoming owns; a
 // day's merge leaves them be, or the NEXT rows would vanish between the
 // six-hourly schedule fetches.
@@ -203,7 +209,7 @@ inline void mergeFeed(Snapshot& feed,const Snapshot& part,const std::string& fet
  for(const auto& p:part.games){std::string d=gameDate(p);if(d>=start&&d<=end)feed.games.push_back(p);}
  std::stable_sort(feed.games.begin(),feed.games.end(),[](const Game& a,const Game& b){return isoEpoch(a.start)>isoEpoch(b.start);});
  if(feed.games.size()>cap)feed.games.resize(cap);
- std::vector<std::string> days{fetched};for(const auto& p:part.games)days.push_back(gameDate(p));for(const auto& c:feed.covered)days.push_back(c);
+ std::vector<std::string> days;if(fetched<shiftDate(end,-1)||(fetched<end&&!dayOpen(feed,fetched)))days.push_back(fetched);for(const auto& c:feed.covered)days.push_back(c);
  feed.covered.clear();for(const auto& d:days)if(d>=start&&d<=end&&!covers(feed,d))feed.covered.push_back(d);
  feed.date=end;feed.span=span;if(part.updated)feed.updated=part.updated;
 }

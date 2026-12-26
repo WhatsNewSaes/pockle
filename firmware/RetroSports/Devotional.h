@@ -27,8 +27,8 @@ inline std::string devotionalSystemPrompt(){
   "so the kid hears first what Jesus did, and only then what we do in response; never make the lesson 'be good so God will like you'. "
   "Plain words a 7-year-old understands, warm and encouraging, no theology jargon, do not quote other Bible verses, no markdown.";
 }
-inline std::string devotionalRequestBody(const BibleRef& ref,const std::string& verse,const std::string& context){
- return "{\"model\":\""+std::string(VOICE_MODEL)+"\",\"response_format\":{\"type\":\"json_object\"},\"max_tokens\":1500,\"temperature\":0.7," // room for the model's thinking tokens, which count against the limit
+inline std::string devotionalRequestBody(const BibleRef& ref,const std::string& verse,const std::string& context,bool backup=false){
+ return "{"+voiceModelFields(backup)+",\"response_format\":{\"type\":\"json_object\"},\"max_tokens\":1500,\"temperature\":0.7," // room for the model's thinking tokens, which count against the limit
   "\"messages\":[{\"role\":\"system\",\"content\":\""+jsonEscape(devotionalSystemPrompt())+"\"},"
   "{\"role\":\"user\",\"content\":\""+jsonEscape("Verse of the day: "+bibleRefLabel(ref,false)+" - "+verse+"\nContext: "+context)+"\"}]}";
 }
