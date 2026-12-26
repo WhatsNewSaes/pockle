@@ -484,3 +484,5 @@ After a wake: the scores are shown before the half-megabyte schedule is fetched,
 At the user's request the Pokedex is opt-in: a tenth Settings row, `POKEDEX: OFF`, saved in NVS (`dex`). Off, its index is never loaded, so the launcher bar, the pages, about 43 KB of sprites and the voice action are all absent, and the voice prompt does not mention Pokemon. The row shows only on a board with `/dex` on its data partition; a release cannot carry those files. A board that already had the Pokedex starts with it off too.
 
 Found on the way: since v1.8.0 a `//` comment joined to the next statement had disabled four Settings rows (SLEEP DISPLAY, SPOKEN REPLIES, DARK MODE, SLEEP 11PM-6:30AM); pressing any of them checked for updates instead. Fixed.
+
+On the device the same day (USB, this build): speech and a spoken "Who won the Super Bowl last season?" answered correctly end to end. Score fetches that ran during the voice session failed with "SSL - Memory allocation failed": two TLS sessions do not fit in internal RAM. Fetches now wait while the voice connection is open (`voiceHolding`), and a failure in that time does not count toward the self-heal restart.

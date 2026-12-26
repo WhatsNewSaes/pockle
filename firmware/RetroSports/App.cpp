@@ -327,13 +327,17 @@ static bool fetchTeam(int league,const std::string& team,const std::string& date
 // closed. Each handshake costs about a second on this chip.
 static NetworkClientSecure* voiceClient=nullptr;
 static HTTPClient* voiceHttp=nullptr; // long-lived: HTTPClient's destructor would close the socket
+// Two TLS sessions do not fit in internal RAM: while the voice one is open, fetches wait their turn instead of failing.
+// A connection only warmed up (and closed by the server later) stops counting after 30 seconds.
+static std::atomic<bool> voiceHeld(false);static std::atomic<uint32_t> voiceHeldAt(0);
 static bool voiceConnect(){
+ voiceHeldAt=millis();voiceHeld=true;
  if(!voiceClient){voiceClient=new NetworkClientSecure;voiceClient->setCACert(SCORE_ROOTS);voiceClient->setHandshakeTimeout(20);voiceClient->setTimeout(20);}
  if(!voiceHttp)voiceHttp=new HTTPClient;
  if(voiceClient->connected())return true;
  uint32_t t=millis();bool ok=voiceClient->connect("openrouter.ai",443);Serial.printf("VOICE connect ok=%d %lums\n",ok,(unsigned long)(millis()-t));return ok;
 }
-static void voiceDisconnect(){if(voiceClient)voiceClient->stop();}
+static void voiceDisconnect(){if(voiceClient)voiceClient->stop();voiceHeld=false;}
 static void voiceHeaders(HTTPClient& http,const char* key){
  http.setReuse(true);http.setTimeout(45000);http.setConnectTimeout(12000);
  http.addHeader("Content-Type","application/json");http.addHeader("Authorization",String("Bearer ")+key);
@@ -388,6 +392,7 @@ static VoiceReply askVoice(const VoiceJob& job){
  Serial.printf("VOICE http=%d sent=%u got=%u ok=%d heard=\"%s\" answer=\"%s\" nav=%d/%s err=%s heap=%u\n",code,(unsigned)bodyLen,(unsigned)resp.length,r.ok,r.heard.c_str(),r.answer.c_str(),r.league,r.teamAbbr.c_str(),r.error.c_str(),ESP.getFreeHeap());
  return r;
 }
+static bool voiceHolding();
 // Reads the answer aloud: the speech streams from OpenRouter as raw PCM
 // (de-chunked here since HTTP/1.1 keeps the connection reusable) and is
 // played as it arrives.
@@ -407,6 +412,7 @@ struct ChunkedReader {
 };
 static std::atomic<int> speakState(0); // 0 idle, 1 fetching, 2 playing; the loop mirrors it into ui.speaking
 static std::atomic<bool> speakAbort(false);
+static bool voiceHolding(){return voiceHeld&&(speakState||millis()-voiceHeldAt<30000);}
 // Stops a reading in progress: the stream loop bails out and the speaker drops what is queued.
 static void stopSpeaking(){if(speakState){speakAbort=true;audio::playAbort();Serial.println("SPEAK stopped");}}
 // Streams the spoken form of a text from the voice service; every decoded PCM chunk goes to the sink.
@@ -666,6 +672,7 @@ static void networkTask(void*){
    Snapshot feed;loadCache(req.league,end,true,"",feed);feed.league=req.league;
    bool any=false,skipped=false;
    for(const auto& day:feedMissing(feed,start,end)){
+    if(any&&voiceHolding())break; // the rest after the voice is done
     Snapshot part;if(!fetchDay(req.league,day,end,start,part,result->code)){
      skipped=true;if(result->code!=200||day==end)break; // no connection, or no scores for today: try again later
      continue;} // one day that does not read must not hide the days before it
@@ -1399,7 +1406,7 @@ static void handleResults(){
   if(ui.page==Page::Detail&&ui.gameIndex<(int)ui.snapshot.games.size()&&ui.snapshot.games[ui.gameIndex].id==r->game){ui.detail=r->ok?r->detail:GameDetail{};ui.detail.id=r->game;dirty=true;}
   detailFetchedAt=millis();delete r;return;
  }
- connFails=r->ok?0:(r->code<=0?connFails+1:connFails);
+ connFails=r->ok?0:(r->code<=0&&!voiceHolding()?connFails+1:connFails);
  Serial.printf("FETCH league=%d date=%s feed=%d team=%s http=%d ok=%d games=%u more=%d\n",r->league,r->date.c_str(),r->feed,r->team.c_str(),r->code,r->ok,(unsigned)r->snapshot.games.size(),r->more);
  if(r->ok){ui.storage=r->stored;if(lastDateSaved!=r->date.c_str()){lastDateSaved=r->date.c_str();prefs.putString("lastDate",lastDateSaved);}
   if(r->feed&&ui.page==Page::Home&&(ui.tab==0||r->league==ui.league)){const int keep=ui.selected;buildRecent();ui.selected=std::min(keep,ui.tab>0?HOME_NEXT+(int)visibleGames(ui).size():HOME_ALL_ROW-1+(int)ui.recent.size());dirty=true;}
@@ -1419,7 +1426,7 @@ static void handleResults(){
  // A feed with days still to backfill continues almost immediately.
  const bool other=!sameView(r->league,r->date,r->feed,r->team)&&(ui.page==Page::Games||ui.page==Page::Detail||(viewPage()&&!refreshWake&&leagueWanted(ui.league,millis()))); // the page moved on meanwhile: its league next
  const bool pending=(!viewPage()||refreshWake)&&nextLeague(millis())>=0; // another league is stale or still unfetched since the wake
- fetchFails=r->ok?0:fetchFails+1; // a first miss is usually Wi-Fi still settling after a wake: soon again, then every two minutes
+ fetchFails=r->ok?0:voiceHolding()?fetchFails:fetchFails+1; // a first miss is usually Wi-Fi still settling after a wake: soon again, then every two minutes
  nextFetch=other?0:millis()+(r->ok?(r->more||pending?1500:60000):fetchFails<=3?5000:120000);delete r;
 }
 static void serialControl(){
@@ -1559,8 +1566,9 @@ void loopApp(){
  static bool pendingVerify=true;if(pendingVerify&&((ui.online&&ui.clockValid)||now>120000)){pendingVerify=false;esp_ota_mark_app_valid_cancel_rollback();Serial.println("UPDATE build verified");}
  if(restartAt&&(int32_t)(now-restartAt)>=0&&!panelPending){Serial.println("UPDATE restarting");delay(100);ESP.restart();}
  if(autoUpdateCheck&&ui.online&&ui.clockValid&&!requestBusy)requestUpdate(false);
- if(ui.online&&ui.clockValid&&!requestBusy&&devoSyncDue()&&(int32_t)(now-nextDevoSync)>=0)requestDevoSync();
- if(ui.online&&ui.clockValid&&!requestBusy&&devotionalStale()&&(int32_t)(now-nextDevotional)>=0)requestDevotional();
+ const bool netFree=!requestBusy&&!voiceHolding();
+ if(ui.online&&ui.clockValid&&netFree&&devoSyncDue()&&(int32_t)(now-nextDevoSync)>=0)requestDevoSync();
+ if(ui.online&&ui.clockValid&&netFree&&devotionalStale()&&(int32_t)(now-nextDevotional)>=0)requestDevotional();
  // A screen left alone goes to sleep, the setup page included once its hotspot has closed, and a voice answer
  // or error still showing; only a hotspot that is open, a question in flight, sound, or an update keeps the board up.
  const bool voiceBusy=ui.voice!=VoiceState::Idle&&ui.voice!=VoiceState::Answer&&ui.voice!=VoiceState::Error;
@@ -1576,11 +1584,11 @@ void loopApp(){
  if(nightSleep&&ui.clockValid&&ui.page!=Page::Wifi&&!ui.ap){tm lt{};localtime_r((const time_t*)&ui.now,&lt);
   if(lt.tm_hour==23&&lt.tm_min==0&&lastSleepDay!=lt.tm_yday){lastSleepDay=lt.tm_yday;Serial.println("SLEEP scheduled bedtime");sleepScreen(true);}}
  // A matchup page fetches its details once, and again each minute while the game is on.
- if(ui.page==Page::Detail&&ui.online&&ui.clockValid&&!requestBusy&&ui.gameIndex<(int)ui.snapshot.games.size()){
+ if(ui.page==Page::Detail&&ui.online&&ui.clockValid&&netFree&&ui.gameIndex<(int)ui.snapshot.games.size()){
   const Game& g=ui.snapshot.games[ui.gameIndex];
   if(ui.detail.id!=g.id||(g.state!="post"&&now-detailFetchedAt>60000))requestDetail(g);
  }
- if(ui.online&&ui.clockValid&&!requestBusy&&(int32_t)(now-nextWeather)>=0&&(!ui.weather.valid||ui.now-ui.weather.fetched>3000||nextWeather==0)){requestWeather();nextWeather=now+300000;}
+ if(ui.online&&ui.clockValid&&netFree&&!requestBusy&&(int32_t)(now-nextWeather)>=0&&(!ui.weather.valid||ui.now-ui.weather.fetched>3000||nextWeather==0)){requestWeather();nextWeather=now+300000;}
  // The PWR key: the PMU latches a short press in IRQ status 2 (0x49, bit 3; write 1 to clear). A tap puts the board to sleep, like a BOOT hold.
  // (A long hold is the PMU's own power-off, after which a 1 s press powers the board back on.)
  {static uint32_t nextPmuPoll=0;if((int32_t)(now-nextPmuPoll)>=0){nextPmuPoll=now+200;const int st=pmuRead(0x49);
@@ -1595,7 +1603,7 @@ void loopApp(){
  }
  // Moving to a league not fetched since the wake (or gone stale) fetches it at once, not when the last page's minute is up.
  {static int lastTab=-1;if(ui.tab!=lastTab){lastTab=ui.tab;if(ui.tab>0&&viewPage()&&leagueWanted(ui.league,now))nextFetch=now;}}
- if(ui.online&&ui.clockValid&&!requestBusy&&(int32_t)(now-nextFetch)>=0){
+ if(ui.online&&ui.clockValid&&netFree&&!requestBusy&&(int32_t)(now-nextFetch)>=0){
   if(viewPage()&&!refreshWake)requestScores(ui.league,ui.date,ui.feed,ui.filter);
   else { // background rotation: on a refresh wake only the planned leagues; awake, back to back until every league is fresh, then live leagues each minute and idle ones every 15
    const int l=nextLeague(now);
