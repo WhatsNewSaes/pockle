@@ -189,7 +189,7 @@ class Renderer {
    const std::string group=rg.header.empty()?leagues[rg.league].name:upperText(rg.header); // a divider per followed team, or per league when nobody is followed
    if(group!=lastGroup){std::string s=" "+clean(group,34)+" ";int w=int(s.size())*12;c.fillRect(16,ry+13,448,3,0);c.fillRect(240-w/2,ry+6,w+1,16,1);text(240-w/2,ry+6,s,2);text(240-w/2+1,ry+6,s,2);ry+=28;lastGroup=group;}
    if(ry+56>770)break;
-   std::string status=rg.next?"NEXT: "+dayLabel(start,u.now)+" "+clockLabel(start):dayLabel(start,u.now)+" "+(rg.game.state=="in"&&!u.online?"SAVED ":"")+compactStatus(rg.game.status);
+   std::string status=rg.next?"NEXT: "+dayLabel(start,u.now)+" "+kickoffLabel(rg.game):dayLabel(start,u.now)+" "+(rg.game.state=="in"&&!u.online?"SAVED ":"")+compactStatus(rg.game.status);
    const bool beforeDivider=i+1<u.recent.size()&&(u.recent[i+1].league!=rg.league||u.recent[i+1].header!=rg.header);
    gameRow(ry,rg.league,rg.game,selBase>=0&&u.selected==selBase+(int)i,status,!beforeDivider);ry+=56;}
   if(u.recent.empty()){
@@ -238,7 +238,7 @@ class Renderer {
  std::string state(const UI& u,const Game& g){
   const int64_t start=isoEpoch(g.start);const bool multiDay=u.snapshot.span>0||!u.snapshot.team.empty();
   const std::string day=multiDay?dayLabel(start,u.now)+" ":"";
-  if(g.state=="pre")return day+clockLabel(start);
+  if(g.state=="pre")return day+kickoffLabel(g);
   if(g.state=="in"&&!fresh(u.snapshot,u.now,u.online,u.failed))return "SAVED "+compactStatus(g.status);
   return day+compactStatus(g.status);
  }
@@ -278,7 +278,7 @@ class Renderer {
  // Matchup page status always carries the day.
  std::string fullState(const UI& u,const Game& g){
   const int64_t start=isoEpoch(g.start);const std::string day=dayLabel(start,u.now)+" ";
-  if(g.state=="pre")return day+clockLabel(start);
+  if(g.state=="pre")return day+kickoffLabel(g);
   if(g.state=="in"&&!fresh(u.snapshot,u.now,u.online,u.failed))return "SAVED "+compactStatus(g.status);
   return day+compactStatus(g.status);
  }
@@ -404,7 +404,7 @@ class Renderer {
     {const int left=88+int(a.size())*21+8,right=392-int(h.size())*21-8,mid=(left+right)/2,width=std::max(60,right-left);
      const int64_t start=isoEpoch(g.start);const bool saved=g.state=="in"&&!fresh(u.snapshot,u.now,u.online,u.failed);
      // Stacked on the scores' centerline: the date, the status or kickoff time, then the venue.
-     std::vector<std::pair<std::string,bool>> lines{{clean(dayLabel(start,u.now),width/12),true},{clean(g.state=="pre"?clockLabel(start):compactStatus(g.status),width/12),true}};
+     std::vector<std::pair<std::string,bool>> lines{{clean(dayLabel(start,u.now),width/12),true},{clean(g.state=="pre"?kickoffLabel(g):compactStatus(g.status),width/12),true}};
      if(saved)lines.push_back({"SAVED SCORE",false});
      {std::string rest=g.venue;for(int l=0;l<2&&!rest.empty();l++){std::string line,word;size_t p=0;
        while(p<=rest.size()){size_t q=rest.find(' ',p);word=rest.substr(p,q==std::string::npos?std::string::npos:q-p);std::string trial=line.empty()?word:line+" "+word;if(!line.empty()&&rowWidth(trial)>width)break;line=trial;p=q==std::string::npos?rest.size()+1:q+1;}
@@ -514,7 +514,7 @@ class Renderer {
     for(int i=pages[page];i<last;i++){const auto& it=items[i];
      if(it.pos<0){std::string s=" "+it.header+" ";int w=int(s.size())*12;c.fillRect(16,ry+13,448,3,0);c.fillRect(240-w/2,ry+6,w+1,16,1);text(240-w/2,ry+6,s,2);text(240-w/2+1,ry+6,s,2);ry+=28;continue;}
      const Game& g=u.snapshot.games[it.pos];const bool beforeDivider=i+1<last&&items[i+1].pos<0;
-     gameRow(ry,u.league,g,false,clockLabel(isoEpoch(g.start)),!beforeDivider);ry+=56;}}
+     gameRow(ry,u.league,g,false,kickoffLabel(g),!beforeDivider);ry+=56;}}
   }else if(u.page==Page::Translation){ // the installed translations, each with a line parents can read
    bold(12,22,"BIBLE VERSION",2);c.drawFastHLine(12,46,456,0);int y=58;
    for(size_t i=0;i<u.translations.size()&&y+140<=740;i++){const Translation& t=u.translations[i];const bool sel=u.selected==(int)i;const int ink=sel?1:0;

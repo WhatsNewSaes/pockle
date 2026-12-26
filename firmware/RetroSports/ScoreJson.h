@@ -62,11 +62,13 @@ inline bool decodeScores(JsonVariantConst root,int league,const std::string& dat
  auto events=root["events"].as<JsonArrayConst>();if(events.size()>200)return false;
  for(JsonObjectConst e:events){
   Game g;g.id=js(e["id"]);g.start=js(e["date"]);
-  const auto epoch=isoEpoch(g.start);
   auto c=e["competitions"][0]; auto status=e["status"];
   if(status.isNull())status=c["status"];
   g.state=js(status["type"]["state"]);g.status=clean(js(status["type"]["shortDetail"],"Status unavailable"));
   g.complete=status["type"]["completed"]|false;
+  // A kickoff not set yet is given as midnight Eastern, the evening before farther west: noon keeps it on its day.
+  if(g.status=="TBD"&&g.start.size()>=16&&(g.start.compare(11,5,"05:00")==0||g.start.compare(11,5,"04:00")==0))g.start.replace(11,2,"17");
+  const auto epoch=isoEpoch(g.start);
   g.week=e["week"]["number"]|0;g.seasonType=e["season"]["type"]|0;if(!g.seasonType)g.seasonType=e["seasonType"]["type"]|0;if(g.week<0||g.week>30)g.week=0;
   g.venue=clean(js(c["venue"]["fullName"]));
   if(g.id.empty()||!epoch||g.state.empty()||!c["competitors"].is<JsonArrayConst>())return false;
@@ -76,6 +78,7 @@ inline bool decodeScores(JsonVariantConst root,int league,const std::string& dat
    if(js(p["homeAway"])=="home")g.home=t;else if(js(p["homeAway"])=="away")g.away=t;
   }
   if(g.home.id.empty()||g.away.id.empty()||g.home.name.empty()||g.away.name.empty())return false;
+  if(g.home.id[0]=='-'&&g.away.id[0]=='-')continue; // a playoff game with neither team known yet
   auto kept=[&](const Team& t){return keep&&std::find(keep->begin(),keep->end(),t.id)!=keep->end();};
   if(rankedOnly&&!g.home.rank&&!g.away.rank&&!kept(g.home)&&!kept(g.away))continue;
   next.games.push_back(g);

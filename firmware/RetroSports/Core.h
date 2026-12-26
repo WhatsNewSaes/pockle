@@ -39,7 +39,11 @@ static const int feedDays[] = {7, 28, 7, 8, 7};
 inline std::string weekLabel(int league,const Game& g){
  if(g.week<=0||!isFootball(league))return "";
  if(g.seasonType==1)return "PRESEASON WEEK "+std::to_string(g.week);
- if(g.seasonType==3){static const char* rounds[]={"","WILD CARD","DIVISIONAL ROUND","CONFERENCE FINALS","PRO BOWL","SUPER BOWL"};if(league==1&&g.week>=1&&g.week<=5)return rounds[g.week];return "POSTSEASON "+std::to_string(g.week);}
+ if(g.seasonType==3){
+  if(league==3)return "BOWL GAMES"; // ESPN files every bowl and playoff game under one week
+  if(g.week<=3){static const char* rounds[]={"","WILD CARD","DIVISIONAL ROUND","CONFERENCE FINALS"};return rounds[g.week];}
+  return g.away.id=="31"||g.away.id=="32"?"PRO BOWL":"SUPER BOWL"; // the Super Bowl is week 5 in a season with a Pro Bowl game (AFC 31, NFC 32), else week 4
+ }
  return "WEEK "+std::to_string(g.week);
 }
 // A feed snapshot (span>0) holds games from the last `span` days sorted newest
@@ -126,6 +130,8 @@ inline std::string compactStatus(std::string s){
 inline std::string clockLabel(int64_t epoch){
  if(!epoch)return "TBD";time_t t=epoch;tm b{};localtime_r(&t,&b);char s[16];strftime(s,sizeof(s),"%I:%M %p",&b);return s[0]=='0'?s+1:s;
 }
+// A scheduled game's time; ESPN's status is "TBD" until the kickoff is set.
+inline std::string kickoffLabel(const Game& g){return g.status=="TBD"?"TIME TBD":clockLabel(isoEpoch(g.start));}
 // Compact leader cell for the matchup table (14 characters): surname plus the
 // yards for football ("Cook III 154"), surname plus the first two items
 // otherwise ("Judge 1-3 HR", "Young 29").
@@ -174,20 +180,42 @@ inline void mergeUpcoming(Snapshot& feed,const Snapshot& part,const std::string&
  if(feed.games.size()>cap)feed.games.resize(cap);
  feed.upcomingAt=now;
 }
-// The week a football league is in now: the lowest week with a game still to play, else the last played week plus one.
+// Weeks in playing order: the regular season as numbered, postseason rounds from 101; 0 for anything else.
+constexpr int POSTSEASON=100;
+inline int weekKey(const Game& g){return g.week<=0?0:g.seasonType==2?g.week:g.seasonType==3?POSTSEASON+g.week:0;}
+inline int lastRegularWeek(int league){return league==3?16:18;}
+inline int weekAfter(int league,int key){return key==lastRegularWeek(league)?POSTSEASON+1:key+1;}
+// The week a football league is in now: the lowest week with a game still to play, else the one after the last played.
 inline int currentWeek(const Snapshot& s){
- int open=0,played=0;for(const auto& g:s.games){if(g.seasonType!=2||g.week<=0)continue;if(g.state!="post"){if(!open||g.week<open)open=g.week;}else played=std::max(played,g.week);}
- return open?open:played?played+1:0;
+ int open=0,played=0;for(const auto& g:s.games){const int k=weekKey(g);if(!k)continue;if(g.state!="post"){if(!open||k<open)open=k;}else played=std::max(played,k);}
+ return open?open:played?weekAfter(s.league,played):0;
+}
+// The weeks to ask for to fill the schedule ahead: the one in play and the next. Playoff rounds are a few
+// games each, so those reach one further (the Super Bowl sits behind the Pro Bowl). With every saved game
+// played, the last week comes too: it may have games the feed has not seen. College football's rounds lie up
+// to two weeks apart, longer than its feed, so in bowl season they are asked for whatever is saved.
+inline std::vector<int> weeksAhead(const Snapshot& s,const std::string& today){
+ const int month=atoi(today.substr(4,2).c_str()),day=atoi(today.substr(6,2).c_str());
+ const bool bowls=s.league==3&&(month==1||(month==12&&day>=10));const int end=POSTSEASON+(s.league==3?1:5);
+ int first=currentWeek(s);bool open=false;for(const auto& g:s.games)if(weekKey(g)&&g.state!="post")open=true;
+ if(bowls&&!open)return {POSTSEASON+1};
+ if(!first)return {};
+ const int count=first>POSTSEASON?3:2;
+ if(!open&&first>1)first=first==POSTSEASON+1?lastRegularWeek(s.league):first-1;
+ std::vector<int> out;for(int k=first,n=0;k<=end&&n<count;k=weekAfter(s.league,k),n++)out.push_back(k);
+ if(bowls&&std::find(out.begin(),out.end(),POSTSEASON+1)==out.end())out.push_back(POSTSEASON+1);
+ return out;
 }
 // List order for a scoreboard: live games first, then what is next (soonest first), then results (newest first).
 // On a league scoreboard (`thisWeek`), football's UP NEXT holds only the week in progress: the
-// coming week appears once every game of this one is played. A team page keeps its next game.
+// coming week appears once every game of this one is played; in the playoffs every game with
+// its teams known shows. A team page keeps its next game.
 enum class Section { Live, Next, Results };
 struct Ordered { Section section; int pos; }; // pos indexes the caller's id list
 inline std::vector<Ordered> sectionedOrder(const Snapshot& s,const std::vector<int>& ids,bool thisWeek=false){
  std::vector<Ordered> live,next,results;const int week=thisWeek?currentWeek(s):0;
  for(size_t p=0;p<ids.size();p++){const Game& g=s.games[ids[p]];if(g.state=="in")live.push_back({Section::Live,(int)p});
-  else if(g.state=="pre"){if(week&&g.seasonType==2&&g.week>week)continue;next.push_back({Section::Next,(int)p});}
+  else if(g.state=="pre"){if(week&&week<POSTSEASON&&weekKey(g)>week)continue;next.push_back({Section::Next,(int)p});}
   else results.push_back({Section::Results,(int)p});}
  auto by=[&](bool asc){return [&,asc](const Ordered& a,const Ordered& b){const int64_t x=isoEpoch(s.games[ids[a.pos]].start),y=isoEpoch(s.games[ids[b.pos]].start);return asc?x<y:x>y;};};
  std::stable_sort(live.begin(),live.end(),by(true));std::stable_sort(next.begin(),next.end(),by(true));std::stable_sort(results.begin(),results.end(),by(false));

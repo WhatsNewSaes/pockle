@@ -296,11 +296,9 @@ static bool fetchUpcoming(int league,const std::string& today,Snapshot& feed,int
  Snapshot all;all.league=league;bool any=false;
  if(isFootball(league)){
   const std::vector<std::string> keep=followedIn(league);
-  int week=currentWeek(feed);if(!week)return false;tm lt{};time_t t=time(nullptr);localtime_r(&t,&lt);const int year=lt.tm_year+1900-(lt.tm_mon<2?1:0);
-  bool open=false;for(const auto& g:feed.games)if(g.seasonType==2&&g.week>0&&g.state!="post")open=true;
-  if(!open&&week>1)week--; // every saved game is played: the week may still have games the feed has not seen, so start there
-  for(int w=week;w<=week+1&&w<=18+(league==3?-2:0);w++){
-   String url="https://site.api.espn.com/apis/site/v2/sports/";url+=leagues[league].path;url+="/scoreboard?dates="+String(year)+"&seasontype=2&week="+String(w)+"&limit=200";if(league==3)url+="&groups=80";
+  feed.league=league;tm lt{};time_t t=time(nullptr);localtime_r(&t,&lt);const int year=lt.tm_year+1900-(lt.tm_mon<2?1:0);
+  for(int w:weeksAhead(feed,today)){const bool post=w>POSTSEASON;
+   String url="https://site.api.espn.com/apis/site/v2/sports/";url+=leagues[league].path;url+="/scoreboard?dates="+String(year)+"&seasontype="+(post?"3":"2")+"&week="+String(post?w-POSTSEASON:w)+"&limit=200";if(league==3)url+="&groups=80";
    Snapshot part;if(!fetchJson(url,("week="+std::to_string(w)).c_str(),league,today,"",true,part,code,league==3,&keep))continue;
    for(const auto& g:part.games)all.games.push_back(g);any=true;}
  }else{

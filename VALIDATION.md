@@ -486,3 +486,7 @@ At the user's request the Pokedex is opt-in: a tenth Settings row, `POKEDEX: OFF
 Found on the way: since v1.8.0 a `//` comment joined to the next statement had disabled four Settings rows (SLEEP DISPLAY, SPOKEN REPLIES, DARK MODE, SLEEP 11PM-6:30AM); pressing any of them checked for updates instead. Fixed.
 
 On the device the same day (USB, this build): speech and a spoken "Who won the Super Bowl last season?" answered correctly end to end. Score fetches that ran during the voice session failed with "SSL - Memory allocation failed": two TLS sessions do not fit in internal RAM. Fetches now wait while the voice connection is open (`voiceHolding`), and a failure in that time does not count toward the self-heal restart.
+
+## Playoffs and bowl games in the schedule ahead (December 26, 2026)
+
+`fetchUpcoming` asked only for `seasontype=2`, so nothing past the regular season was ever listed as coming up. `weeksAhead` now orders the weeks (postseason rounds from 101) and follows week 18 with the wild card, up to the Super Bowl; college football's single postseason week is asked for from December 10 through January whatever is saved, since its rounds lie further apart than the 8-day feed. ESPN's 2026 calendar has no Pro Bowl game and numbers the Super Bowl week 4 (it was 5), so the label goes by the teams. Games with neither team known are dropped. A kickoff not set yet (status "TBD", given as midnight Eastern) shows `TIME TBD` and is kept at noon Eastern so it stays on its day farther west. Fixtures are trimmed real replies.

@@ -60,6 +60,25 @@ int main(){
   Snapshot s;assert(decodeScores(parsed,1,"20260925",1790460000,s,"20260901"));assert(!s.games.empty()&&s.games[0].week==3&&s.games[0].seasonType==2);
   assert(weekLabel(1,s.games[0])=="WEEK 3");assert(weekLabel(0,s.games[0]).empty());Game post=s.games[0];post.seasonType=3;post.week=5;assert(weekLabel(1,post)=="SUPER BOWL");post.week=0;assert(weekLabel(1,post).empty());
   JsonDocument c;encodeCache(s,c);Snapshot back;assert(decodeCache(c,back));assert(back.games[0].week==3&&back.games[0].seasonType==2);}
+ // The postseason: rounds follow the regular season, the schedule ahead asks for them, unknown matchups stay hidden.
+ {auto load=[&](const char* file,Snapshot& s){std::ifstream f(std::string("tests/fixtures/")+file);JsonDocument p;assert(!deserializeJson(p,f,DeserializationOption::Filter(filter),DeserializationOption::NestingLimit(30)));assert(decodeScores(p,1,"20261226",1798300000,s,"",true));};
+  auto game=[](int type,int week,const char* state){Game g;g.id=std::to_string(type*100+week)+state;g.start="2027-01-10T18:00Z";g.state=state;g.week=week;g.seasonType=type;g.away={"1","A","AAA","7"};g.home={"2","B","BBB","3"};return g;};
+  auto ahead=[&](int league,std::vector<Game> games,const char* day){Snapshot s;s.league=league;s.games=games;return weeksAhead(s,day);};typedef std::vector<int> W;
+  Snapshot tbd;load("nfl-playoffs-tbd.json",tbd);assert(tbd.games.empty());
+  Snapshot wk18;load("nfl-week18-tbd.json",wk18);assert(wk18.games.size()==2&&gameDate(wk18.games[0])=="20270110"&&kickoffLabel(wk18.games[0])=="TIME TBD");
+  setenv("TZ","PST8PDT,M3.2.0,M11.1.0",1);tzset();assert(gameDate(wk18.games[0])=="20270110");setenv("TZ","EST5EDT,M3.2.0,M11.1.0",1);tzset();
+  Snapshot wc;load("nfl-wildcard.json",wc);assert(wc.games.size()==2&&weekLabel(1,wc.games[0])=="WILD CARD"&&weekKey(wc.games[0])==101);
+  assert(ahead(1,{game(2,16,"post"),game(2,17,"pre")},"20270102")==(W{17,18}));
+  assert(ahead(1,{game(2,17,"post"),game(2,18,"pre")},"20270108")==(W{18,101}));
+  assert(ahead(1,{game(2,18,"post")},"20270111")==(W{18,101,102})); // the regular season is over: the wild card is next
+  assert(ahead(1,{game(2,18,"post"),game(3,1,"pre")},"20270115")==(W{101,102,103}));
+  assert(ahead(1,{game(3,3,"post")},"20270201")==(W{103,104,105})); // past the Pro Bowl, if there is one, to the Super Bowl
+  assert(ahead(1,{game(3,4,"post")},"20270216")==(W{104,105}));assert(ahead(1,{},"20270701").empty());
+  assert(ahead(3,{},"20270108")==(W{101})&&ahead(3,{game(3,1,"post")},"20270112")==(W{101})&&ahead(3,{game(2,15,"post")},"20261212")==(W{101})&&ahead(3,{game(2,16,"pre")},"20261211")==(W{16,101}));
+  assert(ahead(3,{game(2,9,"post"),game(2,10,"pre")},"20261107")==(W{10,11})&&ahead(3,{},"20270801").empty());
+  Game sb=game(3,4,"pre");assert(weekLabel(1,sb)=="SUPER BOWL");sb.away.id="31";sb.home.id="32";assert(weekLabel(1,sb)=="PRO BOWL");assert(weekLabel(3,game(3,1,"pre"))=="BOWL GAMES");
+  Snapshot mix;mix.league=1;mix.games={game(2,18,"pre"),game(3,1,"pre")};assert(sectionedOrder(mix,{0,1},true).size()==1); // week 18 first
+  mix.games={game(3,1,"pre"),game(3,2,"pre")};assert(sectionedOrder(mix,{0,1},true).size()==2);}
  // Team schedule: every date kept, nested scores read, season type from `seasonType`; the page keeps results plus one upcoming game.
  {std::ifstream f("tests/fixtures/nfl-schedule.json");JsonDocument parsed;assert(!deserializeJson(parsed,f,DeserializationOption::Filter(filter),DeserializationOption::NestingLimit(30)));
   Snapshot s;assert(decodeScores(parsed,1,"20260929",1790460000,s,"",true));assert(s.games.size()==3);

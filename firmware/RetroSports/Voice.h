@@ -75,8 +75,8 @@ inline std::string voiceContext(const Snapshot* feeds[LEAGUES],const std::vector
   for(const auto& g:f->games){if(n++>=perLeague)break;
    const int64_t start=isoEpoch(g.start);
    // Spell out who won: "PHI 7 @ CHI 27" alone was misread as a Bears loss.
-   ctx+=g.away.abbr+" (away) "+score(g,g.away)+" at "+g.home.abbr+" (home) "+score(g,g.home)+" ("+(g.state=="pre"?"scheduled "+clockLabel(start):compactStatus(g.status))+", "+dayLabel(start,now);
-   if(g.week>0&&isFootball(l))ctx+=", week "+std::to_string(g.week);
+   ctx+=g.away.abbr+" (away) "+score(g,g.away)+" at "+g.home.abbr+" (home) "+score(g,g.home)+" ("+(g.state=="pre"?"scheduled "+kickoffLabel(g):compactStatus(g.status))+", "+dayLabel(start,now);
+   if(g.week>0&&isFootball(l))ctx+=g.seasonType==3?", "+weekLabel(l,g):", week "+std::to_string(g.week);
    if(g.state=="post"){int a=atoi(g.away.score.c_str()),h=atoi(g.home.score.c_str());if(!g.away.score.empty()&&!g.home.score.empty())ctx+=a>h?", "+g.away.abbr+" won":h>a?", "+g.home.abbr+" won":", tie";}
    ctx+="); ";
   }
